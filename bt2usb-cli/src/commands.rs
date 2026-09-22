@@ -789,10 +789,9 @@ pub fn cmd_set_os(transport: &mut Transport, os_name: &str) -> Result<()> {
         "windows" | "win" | "1" => 1,
         "linux" | "2" => 2,
         "macos" | "mac" | "3" => 3,
-        "standard" | "generic" | "4" => 4,
         _ => {
             eprintln!(
-                "{}: unknown OS '{}'. Valid: auto, windows, linux, macos, standard",
+                "{}: unknown OS '{}'. Valid: auto, windows, linux, macos",
                 "Error".red(),
                 os_name
             );
@@ -805,7 +804,6 @@ pub fn cmd_set_os(transport: &mut Transport, os_name: &str) -> Result<()> {
         1 => "Windows",
         2 => "Linux",
         3 => "macOS",
-        4 => "Standard bridge (no Magic Trackpad emulation)",
         _ => unreachable!(),
     };
 

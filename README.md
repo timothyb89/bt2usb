@@ -233,12 +233,6 @@ is unplugged and plugged back in (or the keyboard sleeps), press any key and
 the keyboard pages the bridge, which accepts connections from bonded devices.
 The bridge does not page keyboards itself, so there is nothing to click.
 
-Latency: an idle keyboard sits in Bluetooth sniff mode and can only deliver a
-key at its next sniff anchor point. The bridge asks the link to leave sniff
-mode as soon as input arrives, so the first key after a pause may be a little
-late but the rest of the burst is not. The keyboard goes back to sniff on its
-own idle timer.
-
 Only one Classic device can be connected at a time, so a keyboard and a Magic
 Trackpad 2 can't be used together yet. Boot protocol carries the standard
 6-key report only: media keys, macros and n-key rollover are not forwarded.
@@ -264,62 +258,6 @@ Once connected it will emulate an appropriate device for the detected host OS
   for clicks works too. The hard-press force touch dictionary lookup doesn't
   work. Custom settings and third-party apps (like BetterTouchTool) aren't
   tested and probably won't work as expected.
-
-## Troubleshooting
-
-### It shows up as a Magic Trackpad on Windows or Linux
-
-That is the macOS personality: on a detected Mac the firmware emulates a Magic
-Trackpad 2, so the USB device reports Apple's vendor ID. Seeing it on another
-host means the boot-time OS probe guessed wrong.
-
-The probe fingerprints the host from how it enumerates USB, and macOS is
-inferred from requests the host does *not* make. A host that has already
-cached the device's descriptors can skip those same requests, so it is a
-guess that can go wrong. Check the "Host OS" field (web UI, or
-`bt2usb-cli status`) to see what was detected.
-
-To pin it, set the override and restart:
-
-```code
-$ bt2usb-cli set-os win     # or: linux, mac
-$ bt2usb-cli restart
-```
-
-In the web UI, use the "OS:" dropdown next to "Re-probe OS" and accept the
-restart prompt. "OS: Auto" hands control back to the probe. "Re-probe OS"
-forces a fresh probe without pinning anything.
-
-### The browser asks me to connect to a "Magic Trackpad"
-
-That entry is the bridge. On a detected Mac it takes on the Magic Trackpad
-identity, name included, so the chooser has nothing else to call it. Pick it.
-
-Older builds of the web UI matched the control interface by HID usage page
-alone. The emulated trackpad carries its own vendor collection on the same
-page, so the chooser offered both under that one name, and picking the wrong
-one made every request fail with "Failed to write the report". The filter now
-matches the usage as well, so only the control interface is offered.
-
-To avoid the name entirely, see below.
-
-### I want the plain bridge on a Mac, not a Magic Trackpad
-
-The Magic Trackpad personality earns its keep only for pointing devices: it
-is how macOS is given high-resolution scrolling, which it will not accept from
-an ordinary mouse. It does nothing for a keyboard, and it makes the bridge
-show up under Apple's vendor ID.
-
-To keep the plain `bt2usb` bridge device on a Mac:
-
-```code
-$ bt2usb-cli set-os standard
-$ bt2usb-cli restart
-```
-
-or pick "OS: Standard (no trackpad)" in the web UI. Keyboards and mice still
-work; what you give up is smooth pixel-level scrolling on macOS. `set-os auto`
-returns to automatic detection.
 
 ## Building
 

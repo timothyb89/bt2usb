@@ -200,12 +200,10 @@ where
     ///
     /// The caller decides whether to accept (typically: only bonded peers).
     /// We stay in the peripheral role: a single HID link needs no role
-    /// switch, and asking for one makes the controller renegotiate the link
-    /// just as it is coming up, for no benefit here — either side may ask to
-    /// leave sniff mode, which is what actually governs input latency. The
-    /// peer usually starts authentication and encryption itself; we request
-    /// both as well, tolerating "already in progress" errors, so the link
-    /// reaches the encrypted state whichever side drives it.
+    /// switch, and skipping it avoids devices that refuse one. The peer
+    /// usually starts authentication and encryption itself; we request both
+    /// as well, tolerating "already in progress" errors, so the link reaches
+    /// the encrypted state whichever side drives it.
     pub async fn accept(&mut self, addr: &BdAddr) -> Result<ConnHandle, Error<C::Error>> {
         let slot = self
             .resources

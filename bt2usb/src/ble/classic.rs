@@ -30,15 +30,6 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 
 use crate::classic_hid::{cod_has_keyboard, cod_is_peripheral, parse_boot_report, BootReport};
 
-/// Bound on each HCI command issued during Classic init.
-///
-/// The BLE connection manager waits on `CLASSIC_INIT_DONE` before it touches
-/// the controller, so a command the controller never answers used to stall
-/// the whole device: init never finished, the gate never opened, the
-/// manager's watchdog slot went stale and the chip reset — in a loop. Init is
-/// best-effort now; a step that times out is logged and skipped.
-const INIT_CMD_TIMEOUT: Duration = Duration::from_secs(2);
-
 /// One-shot gate fired by `classic_bt_task` after it has (re)issued the
 /// merged `SetEventMask`. The BLE connection manager awaits this signal
 /// exactly once before it runs any scan or connect, so the mask update can
@@ -309,8 +300,7 @@ where
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::InquiryCancel>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::AcceptConnectionRequest>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::RejectConnectionRequest>
-        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteScanEnable>
-        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::ExitSniffMode>,
+        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteScanEnable>,
 {
     info!("[classic] Classic BT task started");
 
@@ -361,18 +351,12 @@ where
             // Needed if we ever want to issue RemoteNameRequest as a fallback.
             .enable_remote_name_request_complete(true);
 
-        match embassy_time::with_timeout(
-            INIT_CMD_TIMEOUT,
-            controller.exec(&SetEventMask::new(mask)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => info!("[classic] Event mask updated with Classic events"),
-            Ok(Err(e)) => warn!(
+        match controller.exec(&SetEventMask::new(mask)).await {
+            Ok(_) => info!("[classic] Event mask updated with Classic events"),
+            Err(e) => warn!(
                 "[classic] Failed to set event mask: {:?}",
                 defmt::Debug2Format(&e)
             ),
-            Err(_) => warn!("[classic] SetEventMask timed out"),
         }
     }
 
@@ -382,18 +366,12 @@ where
     // missing piece in the previous "modes 1 and 2 return zero results" attempt.
     {
         use bt_classic_host::link_policy::WriteSimplePairingMode;
-        match embassy_time::with_timeout(
-            INIT_CMD_TIMEOUT,
-            controller.exec(&WriteSimplePairingMode::new(1)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => info!("[classic] Simple Pairing Mode enabled"),
-            Ok(Err(e)) => warn!(
+        match controller.exec(&WriteSimplePairingMode::new(1)).await {
+            Ok(_) => info!("[classic] Simple Pairing Mode enabled"),
+            Err(e) => warn!(
                 "[classic] WriteSimplePairingMode failed: {:?}",
                 defmt::Debug2Format(&e)
             ),
-            Err(_) => warn!("[classic] WriteSimplePairingMode timed out"),
         }
     }
 
@@ -404,18 +382,12 @@ where
     // these events scan results will include both RSSI and the device name.
     {
         use bt_classic_host::link_policy::WriteInquiryMode;
-        match embassy_time::with_timeout(
-            INIT_CMD_TIMEOUT,
-            controller.exec(&WriteInquiryMode::new(2)),
-        )
-        .await
-        {
-            Ok(Ok(_)) => info!("[classic] Inquiry mode set to 2 (EIR)"),
-            Ok(Err(e)) => warn!(
+        match controller.exec(&WriteInquiryMode::new(2)).await {
+            Ok(_) => info!("[classic] Inquiry mode set to 2 (EIR)"),
+            Err(e) => warn!(
                 "[classic] WriteInquiryMode(2) failed: {:?}",
                 defmt::Debug2Format(&e)
             ),
-            Err(_) => warn!("[classic] WriteInquiryMode timed out"),
         }
     }
 
@@ -427,18 +399,15 @@ where
     // bridge does not need to be discoverable.
     {
         use bt_classic_host::link_policy::{WriteScanEnable, SCAN_ENABLE_PAGE};
-        match embassy_time::with_timeout(
-            INIT_CMD_TIMEOUT,
-            controller.exec(&WriteScanEnable::new(SCAN_ENABLE_PAGE)),
-        )
-        .await
+        match controller
+            .exec(&WriteScanEnable::new(SCAN_ENABLE_PAGE))
+            .await
         {
-            Ok(Ok(_)) => info!("[classic] Page scan enabled (connectable)"),
-            Ok(Err(e)) => warn!(
+            Ok(_) => info!("[classic] Page scan enabled (connectable)"),
+            Err(e) => warn!(
                 "[classic] WriteScanEnable failed: {:?}",
                 defmt::Debug2Format(&e)
             ),
-            Err(_) => warn!("[classic] WriteScanEnable timed out"),
         }
     }
 
@@ -1041,22 +1010,6 @@ where
                         defmt::Debug2Format(&e)
                     ),
                 }
-            } else {
-                // Keyboards pick their own sniff interval. Offer sniff
-                // subrating so an idle keyboard can stretch it (up to 500ms)
-                // without changing the base interval; traffic collapses it
-                // back automatically. Latency while typing is handled by
-                // leaving sniff on input (see the report loop).
-                match controller
-                    .exec(&SniffSubrating::new(handle, 800, 0, 0))
-                    .await
-                {
-                    Ok(_) => info!("[classic] Sniff subrating offered (max_latency=800 / 500ms)"),
-                    Err(e) => info!(
-                        "[classic] Sniff subrating not supported by peer: {:?}",
-                        defmt::Debug2Format(&e)
-                    ),
-                }
             }
         }
 
@@ -1207,15 +1160,6 @@ where
         // peer/controller dropping it.
         let mut local_disconnect = false;
 
-        // Sniff tracking (boot-mode devices). A keyboard idling in sniff
-        // delivers each key only at a sniff anchor point, which reads as
-        // typing lag when its interval is long. Like Linux and Windows, we
-        // leave sniff as soon as input arrives; the device re-enters it on
-        // its own idle timer. `unsniff_pending` stops us re-issuing the
-        // command on every packet until the ModeChange confirms it.
-        let mut in_sniff = false;
-        let mut unsniff_pending = false;
-
         let mut report = bt_classic_host::HidReport::new();
         loop {
             let mut rx = [0u8; 259];
@@ -1326,23 +1270,6 @@ where
                                         &report.data[..report.len],
                                     ));
                                 }
-                                if in_sniff && !unsniff_pending {
-                                    // Input while sniffing: go active so the
-                                    // rest of this burst isn't paced by the
-                                    // sniff interval.
-                                    use bt_classic_host::link_policy::ExitSniffMode;
-                                    unsniff_pending = true;
-                                    match controller.exec(&ExitSniffMode::new(handle)).await {
-                                        Ok(_) => debug!("[classic] Exit sniff requested"),
-                                        Err(e) => {
-                                            debug!(
-                                                "[classic] ExitSniffMode failed: {:?}",
-                                                defmt::Debug2Format(&e)
-                                            );
-                                            unsniff_pending = false;
-                                        }
-                                    }
-                                }
                                 continue;
                             }
 
@@ -1406,31 +1333,10 @@ where
                     }
                 }
                 Either4::First(Ok(bt_hci::ControllerToHostPacket::Event(event))) => {
-                    match event.kind {
-                        // Handle disconnection during active session
-                        bt_hci::event::EventKind::DisconnectionComplete => {
-                            error!("[classic] Disconnected!");
-                            break;
-                        }
-                        // [status(1), handle(2), current_mode(1), interval(2)]
-                        // current_mode: 0 = Active, 1 = Hold, 2 = Sniff
-                        bt_hci::event::EventKind::ModeChange if event.data.len() >= 6 => {
-                            let status = event.data[0];
-                            let evt_handle =
-                                u16::from_le_bytes([event.data[1], event.data[2]]) & 0x0FFF;
-                            if status == 0 && evt_handle == handle.raw() {
-                                let mode = event.data[3];
-                                let interval = u16::from_le_bytes([event.data[4], event.data[5]]);
-                                in_sniff = mode == 0x02;
-                                unsniff_pending = false;
-                                info!(
-                                    "[classic] Mode change: {} (interval={} slots)",
-                                    if in_sniff { "sniff" } else { "active" },
-                                    interval
-                                );
-                            }
-                        }
-                        _ => {}
+                    // Handle disconnection during active session
+                    if event.kind == bt_hci::event::EventKind::DisconnectionComplete {
+                        error!("[classic] Disconnected!");
+                        break;
                     }
                 }
                 Either4::First(Ok(_)) => {}

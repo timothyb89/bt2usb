@@ -326,7 +326,6 @@
             <option value="1">OS: Windows</option>
             <option value="2">OS: Linux</option>
             <option value="3">OS: macOS</option>
-            <option value="4">OS: Standard (no trackpad)</option>
           </select>
         </div>
       </div>
@@ -783,39 +782,16 @@
       }
     }
 
-    // The bridge's control interface. On a Mac the bridge takes on the Magic
-    // Trackpad identity so macOS will grant it high-resolution scrolling, and
-    // the emulated trackpad carries its own vendor collection on this very
-    // usage page — under usage 0x0C. Matching the page alone therefore offers
-    // the trackpad collection as well, under the same "Magic Trackpad" name,
-    // and talking to it fails every write. The usage below is what separates
-    // the two; the CLI has always matched on it.
-    const RPC_USAGE_PAGE = 0xFF00;
-    const RPC_USAGE = 0x0001;
-
-    function isRpcCollection(c) {
-      return c.usagePage === RPC_USAGE_PAGE && c.usage === RPC_USAGE;
-    }
-
     async function connect() {
       try {
         const devices = await navigator.hid.requestDevice({
           filters: [
-            { vendorId: 0x05AC, productId: 0x0265, usagePage: RPC_USAGE_PAGE, usage: RPC_USAGE },
-            { vendorId: 0x1209, productId: 0x0001, usagePage: RPC_USAGE_PAGE, usage: RPC_USAGE }
+            { vendorId: 0x05AC, productId: 0x0265, usagePage: 0xFF00 },
+            { vendorId: 0x1209, productId: 0x0001, usagePage: 0xFF00 }
           ]
         });
         if (!devices.length) return;
-        // Chrome can still hand back a device whose first collection is not
-        // the one we asked for, so choose explicitly rather than taking [0].
-        device = devices.find(d => d.collections.some(isRpcCollection));
-        if (!device) {
-          appendLog(3, 'That device has no bt2usb control interface — pick the bridge, not a trackpad');
-          return;
-        }
-        if (device.vendorId === 0x05AC) {
-          appendLog(1, 'Bridge is in macOS mode, so it identifies itself as "Magic Trackpad"');
-        }
+        device = devices[0];
         await device.open();
 
         // Listen for incoming HID reports (event-driven, not stream-based)
@@ -1163,19 +1139,11 @@
 
     async function setForcedOs(val) {
       const osVal = parseInt(val);
-      const osNames = { 0: 'Auto', 1: 'Windows', 2: 'Linux', 3: 'macOS', 4: 'Standard bridge' };
+      const osNames = { 0: 'Auto', 1: 'Windows', 2: 'Linux', 3: 'macOS' };
       try {
         const cbor = encodeCbor([CMD_SET_FORCED_OS, osVal]);
         await sendRequest(cbor);
         appendLog(1, `Forced OS set to: ${osNames[osVal] || 'Unknown'}`);
-        // The USB identity is chosen during boot, so this only takes effect
-        // after a restart.
-        if (confirm(`Forced OS set to ${osNames[osVal]}.\n\nThe USB identity is chosen at boot. Restart now to apply?`)) {
-          try { await sendSimpleRequest(CMD_RESTART); } catch (e) { /* device re-enumerates, no reply */ }
-          appendLog(1, 'Restarting — reconnect once the device re-enumerates');
-        } else {
-          appendLog(2, 'Restart the device to apply the new OS setting');
-        }
       } catch (e) {
         appendLog(3, 'Set forced OS failed: ' + e.message);
       }

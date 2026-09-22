@@ -472,19 +472,16 @@ where
         let mut retval: C::ReturnBuf = CmdReturnBuf::new();
         let (signal, idx) = self.res.le_slots.acquire(C::OPCODE, retval.as_mut()).await;
 
-        // Held for the whole command: dropping this future (a cancelled
-        // `exec`, say under `with_timeout`) must not leave the slot pending
-        // with a pointer into a stack frame that is about to disappear.
-        let _slot = self.res.le_slots.guard(idx);
-
         let transport = &self.mux.transport;
         let write_result = transport.write(cmd).await;
 
         if let Err(e) = write_result {
+            self.res.le_slots.release(idx);
             return Err(cmd::Error::Io(e));
         }
 
         let resp = signal.wait().await;
+        self.res.le_slots.release(idx);
 
         let return_param_bytes =
             bt_hci::param::RemainingBytes::from_hci_bytes_complete(&retval.as_ref()[..resp.len])
@@ -508,19 +505,16 @@ where
     async fn exec(&self, cmd: &C) -> Result<(), cmd::Error<Self::Error>> {
         let (signal, idx) = self.res.le_slots.acquire(C::OPCODE, &mut []).await;
 
-        // Held for the whole command: dropping this future (a cancelled
-        // `exec`, say under `with_timeout`) must not leave the slot pending
-        // with a pointer into a stack frame that is about to disappear.
-        let _slot = self.res.le_slots.guard(idx);
-
         let transport = &self.mux.transport;
         let write_result = transport.write(cmd).await;
 
         if let Err(e) = write_result {
+            self.res.le_slots.release(idx);
             return Err(cmd::Error::Io(e));
         }
 
         let resp = signal.wait().await;
+        self.res.le_slots.release(idx);
 
         resp.status.to_result()?;
         Ok(())
@@ -587,19 +581,16 @@ where
             .acquire(C::OPCODE, retval.as_mut())
             .await;
 
-        // Held for the whole command: dropping this future (a cancelled
-        // `exec`, say under `with_timeout`) must not leave the slot pending
-        // with a pointer into a stack frame that is about to disappear.
-        let _slot = self.res.classic_slots.guard(idx);
-
         let transport = &self.mux.transport;
         let write_result = transport.write(cmd).await;
 
         if let Err(e) = write_result {
+            self.res.classic_slots.release(idx);
             return Err(cmd::Error::Io(e));
         }
 
         let resp = signal.wait().await;
+        self.res.classic_slots.release(idx);
 
         let return_param_bytes =
             bt_hci::param::RemainingBytes::from_hci_bytes_complete(&retval.as_ref()[..resp.len])
@@ -623,19 +614,16 @@ where
     async fn exec(&self, cmd: &C) -> Result<(), cmd::Error<Self::Error>> {
         let (signal, idx) = self.res.classic_slots.acquire(C::OPCODE, &mut []).await;
 
-        // Held for the whole command: dropping this future (a cancelled
-        // `exec`, say under `with_timeout`) must not leave the slot pending
-        // with a pointer into a stack frame that is about to disappear.
-        let _slot = self.res.classic_slots.guard(idx);
-
         let transport = &self.mux.transport;
         let write_result = transport.write(cmd).await;
 
         if let Err(e) = write_result {
+            self.res.classic_slots.release(idx);
             return Err(cmd::Error::Io(e));
         }
 
         let resp = signal.wait().await;
+        self.res.classic_slots.release(idx);
 
         resp.status.to_result()?;
         Ok(())

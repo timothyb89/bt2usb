@@ -133,24 +133,8 @@ impl<const N: usize> CommandSlots<N> {
 
     /// Release a command slot.
     pub fn release(&self, idx: usize) {
-        {
-            let mut slots = self.slots.borrow_mut();
-            slots[idx] = Slot::Empty;
-        }
-        // A caller parked in `try_acquire` (no free slot, or the same opcode
-        // already in flight) is only ever woken from here.
-        self.waker.wake();
-    }
-
-    /// Take a guard that releases `idx` when dropped.
-    ///
-    /// `exec()` holds one for the lifetime of a command so that *cancelling*
-    /// it — a `with_timeout` around a command the controller never answers,
-    /// say — still clears the slot. Without this the slot stays `Pending`
-    /// with a raw pointer to the caller's return buffer, and a late
-    /// `CommandComplete` writes into a stack frame that is long gone.
-    pub fn guard(&self, idx: usize) -> SlotGuard<'_, N> {
-        SlotGuard { slots: self, idx }
+        let mut slots = self.slots.borrow_mut();
+        slots[idx] = Slot::Empty;
     }
 
     fn try_acquire(
@@ -179,17 +163,5 @@ impl<const N: usize> CommandSlots<N> {
             }
         }
         None
-    }
-}
-
-/// Releases a command slot on drop. See [`CommandSlots::guard`].
-pub struct SlotGuard<'a, const N: usize> {
-    slots: &'a CommandSlots<N>,
-    idx: usize,
-}
-
-impl<const N: usize> Drop for SlotGuard<'_, N> {
-    fn drop(&mut self) {
-        self.slots.release(self.idx);
     }
 }
