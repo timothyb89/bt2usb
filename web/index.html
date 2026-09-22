@@ -326,6 +326,7 @@
             <option value="1">OS: Windows</option>
             <option value="2">OS: Linux</option>
             <option value="3">OS: macOS</option>
+            <option value="4">OS: Standard (no trackpad)</option>
           </select>
         </div>
       </div>
@@ -1139,7 +1140,7 @@
 
     async function setForcedOs(val) {
       const osVal = parseInt(val);
-      const osNames = { 0: 'Auto', 1: 'Windows', 2: 'Linux', 3: 'macOS' };
+      const osNames = { 0: 'Auto', 1: 'Windows', 2: 'Linux', 3: 'macOS', 4: 'Standard bridge' };
       try {
         const cbor = encodeCbor([CMD_SET_FORCED_OS, osVal]);
         await sendRequest(cbor);

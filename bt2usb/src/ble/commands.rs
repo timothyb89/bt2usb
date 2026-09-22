@@ -298,11 +298,9 @@ pub async fn handle_set_config(
 /// The scratch register cache is updated by the RPC handler on Core 1.
 pub async fn handle_set_forced_os(flash: &mut Flash<'static, FLASH, Async, FLASH_SIZE>, os: u8) {
     let _ = preferences::store_multiplier(flash, preferences::PREF_KEY_FORCED_OS, os as u32).await;
-    // Mirror it into the scratch register straight away. Boot reads the
-    // override from scratch, and scratch was only ever loaded from flash
-    // *during* boot, so storing to flash alone took two restarts to apply:
-    // the first to copy flash into scratch, the second to act on it.
-    crate::scratch::write_forced_os(os as u32);
+    // The scratch cache that boot actually reads is updated by the RPC
+    // handler as soon as the request arrives; this only makes it survive a
+    // power cycle.
     info!("Forced OS preference stored: {} (restart to apply)", os);
     rpc_log::info("Forced OS stored — restart to apply");
 }
