@@ -783,16 +783,39 @@
       }
     }
 
+    // The bridge's control interface. On a Mac the bridge takes on the Magic
+    // Trackpad identity so macOS will grant it high-resolution scrolling, and
+    // the emulated trackpad carries its own vendor collection on this very
+    // usage page — under usage 0x0C. Matching the page alone therefore offers
+    // the trackpad collection as well, under the same "Magic Trackpad" name,
+    // and talking to it fails every write. The usage below is what separates
+    // the two; the CLI has always matched on it.
+    const RPC_USAGE_PAGE = 0xFF00;
+    const RPC_USAGE = 0x0001;
+
+    function isRpcCollection(c) {
+      return c.usagePage === RPC_USAGE_PAGE && c.usage === RPC_USAGE;
+    }
+
     async function connect() {
       try {
         const devices = await navigator.hid.requestDevice({
           filters: [
-            { vendorId: 0x05AC, productId: 0x0265, usagePage: 0xFF00 },
-            { vendorId: 0x1209, productId: 0x0001, usagePage: 0xFF00 }
+            { vendorId: 0x05AC, productId: 0x0265, usagePage: RPC_USAGE_PAGE, usage: RPC_USAGE },
+            { vendorId: 0x1209, productId: 0x0001, usagePage: RPC_USAGE_PAGE, usage: RPC_USAGE }
           ]
         });
         if (!devices.length) return;
-        device = devices[0];
+        // Chrome can still hand back a device whose first collection is not
+        // the one we asked for, so choose explicitly rather than taking [0].
+        device = devices.find(d => d.collections.some(isRpcCollection));
+        if (!device) {
+          appendLog(3, 'That device has no bt2usb control interface — pick the bridge, not a trackpad');
+          return;
+        }
+        if (device.vendorId === 0x05AC) {
+          appendLog(1, 'Bridge is in macOS mode, so it identifies itself as "Magic Trackpad"');
+        }
         await device.open();
 
         // Listen for incoming HID reports (event-driven, not stream-based)

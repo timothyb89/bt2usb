@@ -290,6 +290,19 @@ In the web UI, use the "OS:" dropdown next to "Re-probe OS" and accept the
 restart prompt. "OS: Auto" hands control back to the probe. "Re-probe OS"
 forces a fresh probe without pinning anything.
 
+### The browser asks me to connect to a "Magic Trackpad"
+
+That entry is the bridge. On a detected Mac it takes on the Magic Trackpad
+identity, name included, so the chooser has nothing else to call it. Pick it.
+
+Older builds of the web UI matched the control interface by HID usage page
+alone. The emulated trackpad carries its own vendor collection on the same
+page, so the chooser offered both under that one name, and picking the wrong
+one made every request fail with "Failed to write the report". The filter now
+matches the usage as well, so only the control interface is offered.
+
+To avoid the name entirely, see below.
+
 ### I want the plain bridge on a Mac, not a Magic Trackpad
 
 The Magic Trackpad personality earns its keep only for pointing devices: it
