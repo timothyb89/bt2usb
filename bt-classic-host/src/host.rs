@@ -199,11 +199,15 @@ where
     /// event) and drive it through authentication and encryption.
     ///
     /// The caller decides whether to accept (typically: only bonded peers).
-    /// We stay in the peripheral role: a single HID link needs no role
-    /// switch, and skipping it avoids devices that refuse one. The peer
-    /// usually starts authentication and encryption itself; we request both
-    /// as well, tolerating "already in progress" errors, so the link reaches
-    /// the encrypted state whichever side drives it.
+    /// We ask to become master (`Role::Central`), as HID hosts do: the master
+    /// owns the polling schedule, so it can exit sniff mode when input
+    /// arrives instead of waiting for the device's sniff anchor points. The
+    /// role switch needs to be allowed by the default link policy
+    /// (`WriteDefaultLinkPolicySettings`); if the peer refuses it, the link
+    /// still comes up with us as peripheral. The peer usually starts
+    /// authentication and encryption itself; we request both as well,
+    /// tolerating "already in progress" errors, so the link reaches the
+    /// encrypted state whichever side drives it.
     pub async fn accept(&mut self, addr: &BdAddr) -> Result<ConnHandle, Error<C::Error>> {
         let slot = self
             .resources
@@ -222,7 +226,7 @@ where
 
         conn.conn.set_connecting();
         self.controller
-            .exec(&AcceptConnectionRequest::new(*addr, Role::Peripheral))
+            .exec(&AcceptConnectionRequest::new(*addr, Role::Central))
             .await
             .map_err(Error::Command)?;
 
