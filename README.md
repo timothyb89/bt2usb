@@ -265,6 +265,49 @@ Once connected it will emulate an appropriate device for the detected host OS
   work. Custom settings and third-party apps (like BetterTouchTool) aren't
   tested and probably won't work as expected.
 
+## Troubleshooting
+
+### It shows up as a Magic Trackpad on Windows or Linux
+
+That is the macOS personality: on a detected Mac the firmware emulates a Magic
+Trackpad 2, so the USB device reports Apple's vendor ID. Seeing it on another
+host means the boot-time OS probe guessed wrong.
+
+The probe fingerprints the host from how it enumerates USB, and macOS is
+inferred from requests the host does *not* make. A host that has already
+cached the device's descriptors can skip those same requests, so it is a
+guess that can go wrong. Check the "Host OS" field (web UI, or
+`bt2usb-cli status`) to see what was detected.
+
+To pin it, set the override and restart:
+
+```code
+$ bt2usb-cli set-os win     # or: linux, mac
+$ bt2usb-cli restart
+```
+
+In the web UI, use the "OS:" dropdown next to "Re-probe OS" and accept the
+restart prompt. "OS: Auto" hands control back to the probe. "Re-probe OS"
+forces a fresh probe without pinning anything.
+
+### I want the plain bridge on a Mac, not a Magic Trackpad
+
+The Magic Trackpad personality earns its keep only for pointing devices: it
+is how macOS is given high-resolution scrolling, which it will not accept from
+an ordinary mouse. It does nothing for a keyboard, and it makes the bridge
+show up under Apple's vendor ID.
+
+To keep the plain `bt2usb` bridge device on a Mac:
+
+```code
+$ bt2usb-cli set-os standard
+$ bt2usb-cli restart
+```
+
+or pick "OS: Standard (no trackpad)" in the web UI. Keyboards and mice still
+work; what you give up is smooth pixel-level scrolling on macOS. `set-os auto`
+returns to automatic detection.
+
 ## Building
 
 ### Quick Start with Just

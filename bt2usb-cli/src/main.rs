@@ -211,7 +211,8 @@ enum Command {
     /// Force a specific OS identity (skip probe on soft reset)
     #[command(name = "set-os")]
     SetOs {
-        /// OS to force: auto, windows, linux, macos
+        /// Identity to force: auto, windows, linux, macos, or standard
+        /// (standard = the plain bridge device, no Magic Trackpad emulation)
         os: String,
     },
 
