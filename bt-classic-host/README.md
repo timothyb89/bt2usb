@@ -93,8 +93,10 @@ while !hid.is_ready(&l2cap) {
     runner.process_acl(&conn, &mut l2cap).await?;
 }
 
-// Set Report Protocol mode (required by most HID devices).
-hid.set_protocol_report(&conn, &mut l2cap).await?;
+// Select Boot Protocol mode: fixed keyboard (Report ID 1) and mouse
+// (Report ID 2) layouts that can be parsed without the SDP HID descriptor.
+// Use `set_protocol_report` instead for devices whose report layout you know.
+hid.set_protocol_boot(&conn, &mut l2cap).await?;
 
 // Main input loop.
 loop {
@@ -108,8 +110,12 @@ loop {
 ### 5. Send output reports (e.g. LEDs)
 
 ```rust
-// SET_REPORT on the control channel
-hid.set_report(&conn, &mut l2cap, ReportType::Output, &[0x01]).await?;
+// DATA(Output) on the interrupt channel — no handshake, the usual way to
+// push keyboard LED state (Report ID 1, bit 1 = Caps Lock).
+hid.send_output_report(&l2cap, &controller, 0x01, &[0x02]).await?;
+
+// SET_REPORT on the control channel — for feature/config reports.
+hid.set_report(&l2cap, &controller, ReportType::Feature, 0xF1, &[0x02, 0x01]).await?;
 ```
 
 ### Feature flags
@@ -138,7 +144,9 @@ The stack always advertises `NoInputNoOutput` IO capability, which selects
 are accepted automatically without numeric comparison.
 
 For peers that fall back to legacy pairing, the stack responds with the PIN
-`"0000"`. This will only succeed if the device accepts that PIN.
+`"0000"`. This will only succeed if the device accepts that PIN. Legacy
+(pre-2.1) keyboards have no fixed PIN: the user must type `0000` followed by
+Enter on the keyboard when it is waiting to pair.
 
 Neither passkey entry, numeric comparison, nor OOB pairing is supported.
 
@@ -162,6 +170,9 @@ Neither passkey entry, numeric comparison, nor OOB pairing is supported.
 - **No outbound L2CAP connection requests from the peer**: The stack only
   initiates L2CAP connections; it cannot accept inbound connection requests
   from the remote device.
+- **No SDP client**: The HID report descriptor is never fetched. Generic
+  devices must be driven in Boot Protocol mode (`set_protocol_boot`), which
+  limits input to the boot keyboard and boot mouse layouts.
 - **No `GET_REPORT` response handling**: Responses to `GET_REPORT` on the
   control channel are logged but not returned to the caller.
 - **ACL data arriving before encryption is dropped**: Any ACL packets that

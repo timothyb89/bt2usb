@@ -37,6 +37,7 @@ mod ble;
 mod ble_hid;
 mod ble_state;
 mod bonding;
+mod classic_hid;
 mod defmt_usb;
 mod device_profile;
 mod framing;

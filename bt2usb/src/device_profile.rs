@@ -58,6 +58,9 @@ pub enum DeviceProfile {
     MagicTrackpad,
     /// Fallback for unknown devices — standard 3-byte mouse
     Generic,
+    /// Keyboard (Classic BT, Boot Protocol) — forwarded as a USB boot keyboard.
+    /// Combo devices also deliver boot mouse reports under this profile.
+    Keyboard,
 }
 
 impl DeviceProfile {
@@ -69,6 +72,7 @@ impl DeviceProfile {
             Self::FullScrollDial16Bit => "Full Scroll Dial", // Same BLE device
             Self::MagicTrackpad => "Magic Trackpad",
             Self::Generic => "",
+            Self::Keyboard => "",
         }
     }
 
@@ -90,6 +94,7 @@ impl DeviceProfile {
             Self::FullScrollDial => 2,
             Self::FullScrollDial16Bit => 3,
             Self::MagicTrackpad => 4,
+            Self::Keyboard => 5,
         }
     }
 
@@ -100,8 +105,15 @@ impl DeviceProfile {
             2 => Self::FullScrollDial,
             3 => Self::FullScrollDial16Bit,
             4 => Self::MagicTrackpad,
+            5 => Self::Keyboard,
             _ => Self::Generic,
         }
+    }
+
+    /// Whether this profile drives the Classic BT session in Boot Protocol
+    /// mode (generic keyboard/mouse) rather than the Magic Trackpad 2 flow.
+    pub fn uses_classic_boot_protocol(&self) -> bool {
+        !matches!(self, Self::MagicTrackpad)
     }
 
     /// Translate a raw BLE HID report into a USB MouseReport.
@@ -120,6 +132,8 @@ impl DeviceProfile {
             Self::FullScrollDial16Bit => translate_scroll_dial(data, len, accum), // Fallback for 8-bit mode
             Self::MagicTrackpad => translate_generic(data, len), // Not used — handled via passthrough
             Self::Generic => translate_generic(data, len),
+            // Boot mouse reports from a combo device: [buttons, x, y, wheel]
+            Self::Keyboard => translate_generic(data, len),
         }
     }
 

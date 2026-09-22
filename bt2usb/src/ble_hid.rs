@@ -132,7 +132,13 @@ pub fn set_slot_layouts(
 
 /// Find the matching report layout for a notification of the given byte length.
 /// Returns the layout whose `total_bytes` matches, or None.
+///
+/// The Classic BT slot (index `MAX_CONNECTIONS`) has no GATT Report Map, so
+/// it never has a layout and always falls back to the heuristic parsers.
 pub fn find_slot_layout(slot: usize, data_len: usize) -> Option<MouseReportLayout> {
+    if slot >= MAX_CONNECTIONS {
+        return None;
+    }
     SLOT_LAYOUTS.lock(|inner| {
         let slots = inner.borrow();
         slots[slot]
@@ -141,6 +147,16 @@ pub fn find_slot_layout(slot: usize, data_len: usize) -> Option<MouseReportLayou
             .copied()
     })
 }
+
+/// Slot index used for reports from the single Classic BT connection.
+/// BLE slots are 0..MAX_CONNECTIONS; Classic sits just past them.
+pub const CLASSIC_SLOT_INDEX: u8 = MAX_CONNECTIONS as u8;
+
+/// Keyboard LED state pushed by the USB host (SET_REPORT Output on the
+/// keyboard interface): bit 0 = Num Lock, bit 1 = Caps Lock, bit 2 = Scroll
+/// Lock. Signaled from Core 1; the Classic task on Core 0 forwards it to a
+/// connected Bluetooth keyboard so its indicator LEDs follow the host.
+pub static KEYBOARD_LED_SIGNAL: Signal<CriticalSectionRawMutex, u8> = Signal::new();
 
 /// Maximum HID report size we'll handle.
 /// Keep at 64 to avoid stack overflow in embassy tasks — HidReportEvent is passed by value.

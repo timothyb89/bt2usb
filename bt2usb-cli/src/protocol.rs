@@ -97,6 +97,7 @@ pub const EVT_LOG: u8 = 3;
 pub const EVT_BOND_STORED: u8 = 4;
 pub const EVT_BATTERY_LEVEL: u8 = 5;
 pub const EVT_DEFMT: u8 = 6;
+pub const EVT_PAIRING_PROMPT: u8 = 7;
 
 // ============ Connection state ============
 
@@ -622,6 +623,15 @@ pub enum Event {
     DefmtFrame {
         data: Vec<u8>,
     },
+    /// Classic pairing needs the user to type a code on the peer device.
+    PairingPrompt {
+        #[allow(dead_code)]
+        address: [u8; 6],
+        /// SSP passkey (6 digits) or legacy PIN (4 digits).
+        passkey: u32,
+        /// True when `passkey` is the fixed legacy PIN rather than an SSP passkey.
+        legacy_pin: bool,
+    },
 }
 
 pub fn decode_event(cbor: &[u8]) -> Result<Event, String> {
@@ -687,6 +697,20 @@ pub fn decode_event(cbor: &[u8]) -> Result<Event, String> {
         EVT_DEFMT => {
             let data = d.bytes().map_err(|e| format!("defmt data: {e}"))?.to_vec();
             Ok(Event::DefmtFrame { data })
+        }
+        EVT_PAIRING_PROMPT => {
+            let addr_bytes = d.bytes().map_err(|e| format!("addr: {e}"))?;
+            let mut address = [0u8; 6];
+            if addr_bytes.len() >= 6 {
+                address.copy_from_slice(&addr_bytes[..6]);
+            }
+            let passkey = d.u32().map_err(|e| format!("passkey: {e}"))?;
+            let legacy_pin = d.bool().unwrap_or(false);
+            Ok(Event::PairingPrompt {
+                address,
+                passkey,
+                legacy_pin,
+            })
         }
         _ => Err(format!("unknown event id: {evt_id}")),
     }

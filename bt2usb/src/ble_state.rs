@@ -98,6 +98,13 @@ pub enum BleEvent {
     },
     /// Battery level changed (0–100%).
     BatteryLevel(u8),
+    /// Classic pairing needs the user to type something on the peer: an SSP
+    /// passkey (6 digits) or, for legacy devices, the fixed PIN.
+    PairingPrompt {
+        address: [u8; 6],
+        passkey: u32,
+        legacy_pin: bool,
+    },
 }
 
 // ============ Channels ============
@@ -148,10 +155,15 @@ pub enum ClassicCommand {
     /// address and disconnect the device if it's currently connected, so it
     /// can't be silently re-stored on the next reconnect.
     ClearBond { address: [u8; 6] },
+    /// The stored profile for a Classic bond changed. If the device is the
+    /// active connection and the new profile needs a different HID session
+    /// (Magic Trackpad vs. boot-protocol keyboard/mouse), the task
+    /// reconnects so the change takes effect without a reboot.
+    UpdateProfile { address: [u8; 6], profile_id: u8 },
 }
 
-/// Command channel for Classic BT task (capacity 2).
-pub static CLASSIC_CMD_CHANNEL: Channel<CriticalSectionRawMutex, ClassicCommand, 2> =
+/// Command channel for Classic BT task (capacity 4).
+pub static CLASSIC_CMD_CHANNEL: Channel<CriticalSectionRawMutex, ClassicCommand, 4> =
     Channel::new();
 
 /// Bond list response for GetBonds command
