@@ -1144,6 +1144,14 @@
         const cbor = encodeCbor([CMD_SET_FORCED_OS, osVal]);
         await sendRequest(cbor);
         appendLog(1, `Forced OS set to: ${osNames[osVal] || 'Unknown'}`);
+        // The USB identity is chosen during boot, so this only takes effect
+        // after a restart.
+        if (confirm(`Forced OS set to ${osNames[osVal]}.\n\nThe USB identity is chosen at boot. Restart now to apply?`)) {
+          try { await sendSimpleRequest(CMD_RESTART); } catch (e) { /* device re-enumerates, no reply */ }
+          appendLog(1, 'Restarting — reconnect once the device re-enumerates');
+        } else {
+          appendLog(2, 'Restart the device to apply the new OS setting');
+        }
       } catch (e) {
         appendLog(3, 'Set forced OS failed: ' + e.message);
       }
