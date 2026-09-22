@@ -1,8 +1,18 @@
-//! Classic Bluetooth task — connects to Classic HID devices (Magic Trackpad 2).
+//! Classic Bluetooth task — connects to Classic HID devices.
 //!
 //! This module handles the full Classic BT connection lifecycle:
 //! ACL → Auth → Encrypt → L2CAP → HIDP, then forwards received HID reports
 //! to `HID_REPORT_CHANNEL` for USB translation.
+//!
+//! Two kinds of HID session are supported, chosen by the bond's profile:
+//! - **Magic Trackpad 2** (`DeviceProfile::MagicTrackpad`): Report Protocol,
+//!   multitouch enable via SET_REPORT, battery polling, raw 0x31 touch
+//!   reports forwarded for PTP/MT2 passthrough.
+//! - **Boot Protocol** (every other profile, `Keyboard` by default for
+//!   keyboards): SET_PROTOCOL(Boot) so the device uses the fixed boot
+//!   keyboard (Report ID 1) and boot mouse (Report ID 2) layouts, which we
+//!   can parse without an SDP client. Keyboard LED state from the USB host
+//!   is forwarded back as an Output report.
 //!
 //! Runs concurrently with the BLE slot tasks and connection manager on Core 0.
 
@@ -12,11 +22,13 @@ use core::sync::atomic::Ordering;
 use bt_classic_host::hidp::ReportType;
 use bt_classic_host::{ClassicRunner, HidClient, HostResources, L2capState};
 use defmt::*;
-use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Ticker, Timer};
+
+use crate::classic_hid::{cod_has_keyboard, cod_is_peripheral, parse_boot_report, BootReport};
 
 /// One-shot gate fired by `classic_bt_task` after it has (re)issued the
 /// merged `SetEventMask`. The BLE connection manager awaits this signal
@@ -26,42 +38,52 @@ use embassy_time::{Duration, Ticker, Timer};
 /// channel commands, so they inherit the gate transitively.
 pub static CLASSIC_INIT_DONE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Cache of EIR-discovered names from the most recent Classic Inquiry, keyed
-/// by BD address. Populated by the inquiry loop when it parses an
-/// ExtendedInquiryResult; consumed by `store_classic_bond` after a successful
-/// pair so the human-readable name ends up in flash alongside the link key.
+/// Cache of devices seen in the most recent Classic Inquiry, keyed by BD
+/// address: the Class of Device from every result type, plus the EIR name
+/// when one was advertised. Consumed after a successful pair so the
+/// human-readable name ends up in flash alongside the link key, and so a
+/// brand-new device gets a sensible default profile (keyboard vs. trackpad)
+/// from its CoD.
 ///
 /// This is a simple ring of recent entries — small and static, not a
 /// long-lived database. Scans overwrite older entries as needed.
-const MAX_CACHED_NAMES: usize = 8;
+const MAX_CACHED_DEVICES: usize = 8;
 
 #[derive(Clone, Copy)]
-struct CachedName {
+struct CachedDevice {
     addr: [u8; 6],
+    cod: [u8; 3],
     name: [u8; 32],
     name_len: u8,
 }
 
-static SCAN_NAME_CACHE: BlockingMutex<
+static SCAN_DEVICE_CACHE: BlockingMutex<
     CriticalSectionRawMutex,
-    RefCell<heapless::Vec<CachedName, MAX_CACHED_NAMES>>,
+    RefCell<heapless::Vec<CachedDevice, MAX_CACHED_DEVICES>>,
 > = BlockingMutex::new(RefCell::new(heapless::Vec::new()));
 
-fn cache_scan_name(addr: &[u8; 6], name: &[u8; 32], name_len: u8) {
-    if name_len == 0 {
-        return;
+/// Record a scanned device. A result without a name never clears a name
+/// cached from an earlier EIR result for the same address.
+fn cache_scan_device(addr: &[u8; 6], cod: &[u8], name: &[u8; 32], name_len: u8) {
+    let mut cod3 = [0u8; 3];
+    if cod.len() >= 3 {
+        cod3.copy_from_slice(&cod[..3]);
     }
-    SCAN_NAME_CACHE.lock(|c| {
+    SCAN_DEVICE_CACHE.lock(|c| {
         let mut cache = c.borrow_mut();
         for entry in cache.iter_mut() {
             if entry.addr == *addr {
-                entry.name = *name;
-                entry.name_len = name_len;
+                entry.cod = cod3;
+                if name_len > 0 {
+                    entry.name = *name;
+                    entry.name_len = name_len;
+                }
                 return;
             }
         }
-        let entry = CachedName {
+        let entry = CachedDevice {
             addr: *addr,
+            cod: cod3,
             name: *name,
             name_len,
         };
@@ -73,13 +95,8 @@ fn cache_scan_name(addr: &[u8; 6], name: &[u8; 32], name_len: u8) {
     });
 }
 
-fn lookup_scan_name(addr: &[u8; 6]) -> Option<([u8; 32], u8)> {
-    SCAN_NAME_CACHE.lock(|c| {
-        c.borrow()
-            .iter()
-            .find(|e| e.addr == *addr)
-            .map(|e| (e.name, e.name_len))
-    })
+fn lookup_scan_device(addr: &[u8; 6]) -> Option<CachedDevice> {
+    SCAN_DEVICE_CACHE.lock(|c| c.borrow().iter().find(|e| e.addr == *addr).copied())
 }
 
 use super::slots;
@@ -145,25 +162,115 @@ impl bt_classic_host::LinkKeyStore for MemoryLinkKeyStore {
 
 // ============ Helpers ============
 
-/// Check if a Bluetooth Class of Device (CoD) indicates a Peripheral (HID) device.
-/// CoD is 3 bytes (24 bits). Major Device Class is bits 12:8 (upper 5 bits of cod[1]).
-/// Major class 0x05 = Peripheral (keyboards, mice, trackpads, gamepads).
-fn cod_is_peripheral(cod: &[u8]) -> bool {
-    if cod.len() < 3 {
-        return false;
+/// Pick the profile for a Classic device that has no stored bond yet.
+///
+/// Keyboards (and keyboard/pointing combos) per the scanned Class of Device
+/// get the `Keyboard` profile so the session runs in Boot Protocol. Anything
+/// else keeps the historical default, Magic Trackpad 2 — the only Classic
+/// pointing device with a dedicated flow. A generic Classic mouse can be
+/// switched to boot mode afterwards with `set-profile <addr> 0 --classic`.
+fn default_profile_for_new_device(addr: &[u8; 6]) -> DeviceProfile {
+    match lookup_scan_device(addr) {
+        Some(dev) if cod_has_keyboard(&dev.cod) => DeviceProfile::Keyboard,
+        _ => DeviceProfile::MagicTrackpad,
     }
-    // CoD byte layout (little-endian from HCI):
-    //   cod[0] = bits 7:0 (format type + minor service)
-    //   cod[1] = bits 15:8 (major service class bits + major device class)
-    //   cod[2] = bits 23:16 (major service class continued)
-    // Major Device Class = bits 12:8 = (cod[1] >> 0) & 0x1F
-    let major_device_class = cod[1] & 0x1F;
-    major_device_class == 0x05
+}
+
+/// Tear down the ACL link and wait (briefly) for the controller to confirm.
+///
+/// Without an explicit HCI Disconnect the peer keeps the link alive until
+/// its supervision timeout, and our next CreateConnection to it fails with
+/// "connection already exists" for several seconds.
+async fn disconnect_link<C>(controller: &C, handle: bt_hci::param::ConnHandle)
+where
+    C: bt_hci::controller::Controller
+        + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::Disconnect>,
+{
+    use bt_hci::cmd::link_control::Disconnect;
+    use bt_hci::param::DisconnectReason;
+
+    if let Err(e) = controller
+        .exec(&Disconnect::new(
+            handle,
+            DisconnectReason::RemoteUserTerminatedConn,
+        ))
+        .await
+    {
+        warn!(
+            "[classic] HCI Disconnect failed: {:?}",
+            defmt::Debug2Format(&e)
+        );
+        return;
+    }
+
+    // Drain events until DisconnectionComplete (or give up after 2s so a
+    // lost controller can't wedge the reconnect loop).
+    let wait = async {
+        let mut rx = [0u8; 259];
+        loop {
+            let rx_ref = &mut rx[..];
+            match controller.read(rx_ref).await {
+                Ok(bt_hci::ControllerToHostPacket::Event(evt))
+                    if evt.kind == bt_hci::event::EventKind::DisconnectionComplete =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => Timer::after_millis(10).await,
+            }
+        }
+    };
+    match embassy_time::with_timeout(Duration::from_secs(2), wait).await {
+        Ok(()) => info!("[classic] Link disconnected"),
+        Err(_) => warn!("[classic] Timed out waiting for DisconnectionComplete"),
+    }
+}
+
+/// Forward a parsed Boot Protocol report to the USB task.
+fn forward_boot_report(report: BootReport) {
+    let mut event = HidReportEvent::new();
+    event.slot_index = crate::ble_hid::CLASSIC_SLOT_INDEX;
+    match report {
+        BootReport::Keyboard(kb) => {
+            // USB boot keyboard layout, byte for byte: [mods, reserved, k1..k6]
+            event.report_type = HidReportType::Keyboard;
+            event.profile = DeviceProfile::Keyboard;
+            event.report_id = 0x01;
+            event.data[..kb.len()].copy_from_slice(&kb);
+            event.len = kb.len();
+        }
+        BootReport::Mouse {
+            buttons,
+            x,
+            y,
+            wheel,
+        } => {
+            // Standard 4-byte mouse layout handled by the Generic translator.
+            event.report_type = HidReportType::Mouse;
+            event.profile = DeviceProfile::Generic;
+            event.report_id = 0x02;
+            event.data[0] = buttons;
+            event.data[1] = x as u8;
+            event.data[2] = y as u8;
+            event.data[3] = wheel as u8;
+            event.len = 4;
+        }
+        BootReport::Unknown { report_id, len } => {
+            debug!(
+                "[classic] Ignoring boot-mode report id=0x{:02x} len={}",
+                report_id, len
+            );
+            return;
+        }
+    }
+    if HID_REPORT_CHANNEL.try_send(event).is_err() {
+        debug!("[classic] HID channel full, dropping boot report");
+    }
 }
 
 // ============ Classic BT Task ============
 
-/// Classic Bluetooth task — connects to Classic HID devices (Magic Trackpad 2).
+/// Classic Bluetooth task — connects to Classic HID devices.
 ///
 /// Runs the full connection lifecycle: ACL → Auth → Encrypt → L2CAP → HIDP.
 /// Forwards received HID reports to HID_REPORT_CHANNEL for USB translation.
@@ -172,6 +279,7 @@ where
     C: bt_hci::controller::Controller
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::controller_baseband::SetEventMask>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::CreateConnection>
+        + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::Disconnect>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::AuthenticationRequested>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::SetConnectionEncryption>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::LinkKeyRequestReply>
@@ -181,6 +289,8 @@ where
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::IoCapabilityRequestReply>
         + bt_hci::controller::ControllerCmdSync<
             bt_hci::cmd::link_control::UserConfirmationRequestReply,
+        > + bt_hci::controller::ControllerCmdSync<
+            bt_hci::cmd::link_control::UserPasskeyRequestNegativeReply,
         > + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteLinkPolicySettings>
         + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::SniffMode>
         + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::SniffSubrating>
@@ -222,6 +332,10 @@ where
             .enable_io_capability_request(true)
             .enable_io_capability_response(true)
             .enable_user_confirmation_request(true)
+            // Passkey Entry (DisplayOnly host vs. keyboard): the controller
+            // hands us the passkey to show in UserPasskeyNotification.
+            .enable_user_passkey_notification(true)
+            .enable_user_passkey_request(true)
             .enable_simple_pairing_complete(true)
             .enable_mode_change(true)
             .enable_inquiry_complete(true)
@@ -401,6 +515,7 @@ where
                                                                 let cod = &data[off + 9..off + 12];
                                                                 let is_hid = cod_is_peripheral(cod);
                                                                 info!("[classic] Found: {:02x} CoD={:02x} hid={}", addr, cod, is_hid);
+                                                                cache_scan_device(&addr, cod, &[0u8; 32], 0);
                                                                 let _ = crate::ble_state::BLE_EVENT_CHANNEL.try_send(
                                                                     crate::ble_state::BleEvent::ScanResult(
                                                                         crate::ble_state::ScanResultData {
@@ -433,6 +548,7 @@ where
                                                                 let is_hid = cod_is_peripheral(cod);
                                                                 let rssi = data[off + 13] as i8;
                                                                 info!("[classic] Found: {:02x} RSSI={} CoD={:02x} hid={}", addr, rssi, cod, is_hid);
+                                                                cache_scan_device(&addr, cod, &[0u8; 32], 0);
                                                                 let _ = crate::ble_state::BLE_EVENT_CHANNEL.try_send(
                                                                     crate::ble_state::BleEvent::ScanResult(
                                                                         crate::ble_state::ScanResultData {
@@ -486,7 +602,7 @@ where
                                                             "[classic] Found: {:02x} rssi={} name_len={} CoD={:02x} hid={}",
                                                             addr, rssi, name_len, cod, is_hid
                                                         );
-                                                        cache_scan_name(&addr, &name, name_len);
+                                                        cache_scan_device(&addr, cod, &name, name_len);
                                                         let _ = crate::ble_state::BLE_EVENT_CHANNEL.try_send(
                                                             crate::ble_state::BleEvent::ScanResult(
                                                                 crate::ble_state::ScanResultData {
@@ -539,20 +655,70 @@ where
                         }
                         ClassicCommand::ScanStop => {}
                         ClassicCommand::Disconnect => {}
+                        // Nothing connected; the new profile is read from
+                        // flash when the next session starts.
+                        ClassicCommand::UpdateProfile { .. } => {}
                     }
                 }
             }
         };
 
+        // --- Resolve the profile before connecting ---
+        // Stored bond wins; a brand-new device gets a default from the CoD
+        // seen during the scan (keyboard → Boot Protocol, else Magic Trackpad).
+        let addr_bytes: [u8; 6] = target_addr.raw().try_into().unwrap_or([0u8; 6]);
+        let mut classic_profile_id = {
+            let mut f = flash_mutex.lock().await;
+            let bonds = bonding::load_classic_bonds(&mut f).await;
+            bonds
+                .iter()
+                .find(|b| b.addr == addr_bytes)
+                .map(|b| b.profile_id)
+                .unwrap_or_else(|| default_profile_for_new_device(&addr_bytes).to_id())
+        };
+        let has_link_key = {
+            use bt_classic_host::LinkKeyStore;
+            link_keys.borrow().load(&target_addr).is_some()
+        };
+        info!(
+            "[classic] Target {:?} profile={:?} bonded={}",
+            target_addr,
+            DeviceProfile::from_id(classic_profile_id),
+            has_link_key
+        );
+        if !has_link_key {
+            crate::rpc_log::info(
+                "Pairing: no PIN needed (Just Works). Keep the device in pairing mode.",
+            );
+        }
+
         // --- Connect with retry ---
-        // The remote device may still think it's connected from a previous session
-        // (link supervision timeout not yet expired). Retry a few times with delays.
+        // The remote device may still think it's connected from a previous
+        // session (link supervision timeout not yet expired). Retry a few
+        // times with delays.
+        //
+        // Pairing normally uses "Just Works" (we declare NoInputNoOutput, so
+        // no PIN is ever asked for). Some keyboards insist on MITM protection
+        // and refuse that; if pairing itself is rejected we retry as a
+        // DisplayOnly host, which makes the controller generate a 6-digit
+        // passkey for the user to type on the keyboard. The passkey is
+        // surfaced through `on_pairing_prompt` to the CLI/web UI.
         let handle = {
             const MAX_RETRIES: u8 = 5;
             let mut attempt = 0u8;
+            let mut passkey_mode = false;
             loop {
                 attempt += 1;
-                info!("[classic] Connecting (attempt {}/{})", attempt, MAX_RETRIES);
+                runner.set_io_capability(if passkey_mode {
+                    bt_hci::param::IoCapability::DisplayOnly
+                } else {
+                    bt_hci::param::IoCapability::NoInputNoOutput
+                });
+                runner.set_pairing_prompt_handler(Some(on_pairing_prompt));
+                info!(
+                    "[classic] Connecting (attempt {}/{}, passkey_mode={})",
+                    attempt, MAX_RETRIES, passkey_mode
+                );
                 let _ = crate::ble_state::BLE_EVENT_CHANNEL.try_send(
                     crate::ble_state::BleEvent::StateChanged(
                         crate::protocol::ConnectionState::Connecting,
@@ -571,11 +737,27 @@ where
                             attempt,
                             defmt::Debug2Format(&e)
                         );
+                        let pairing_refused = !has_link_key
+                            && matches!(
+                                e,
+                                bt_classic_host::Error::AuthenticationFailed
+                                    | bt_classic_host::Error::EncryptionFailed
+                                    | bt_classic_host::Error::Disconnected
+                            );
+                        if pairing_refused && !passkey_mode {
+                            passkey_mode = true;
+                            info!("[classic] Pairing refused; switching to passkey entry");
+                            crate::rpc_log::warn(
+                                "Just Works pairing refused; retrying with passkey entry",
+                            );
+                        }
                         if attempt >= MAX_RETRIES {
                             warn!(
                                 "[classic] All {} attempts failed, will retry in 30s",
                                 MAX_RETRIES
                             );
+                            let _ = crate::ble_state::BLE_EVENT_CHANNEL
+                                .try_send(crate::ble_state::BleEvent::PairingFailed);
                             Timer::after_secs(30).await;
                             continue 'connect;
                         }
@@ -586,17 +768,7 @@ where
         };
 
         // --- Mark Classic device as connected for status reporting ---
-        let addr_bytes: &[u8; 6] = target_addr.raw().try_into().unwrap_or(&[0u8; 6]);
-        let classic_profile_id = {
-            let mut f = flash_mutex.lock().await;
-            let bonds = bonding::load_classic_bonds(&mut f).await;
-            bonds
-                .iter()
-                .find(|b| &b.addr == addr_bytes)
-                .map(|b| b.profile_id)
-                .unwrap_or(DeviceProfile::MagicTrackpad.to_id())
-        };
-        slots::set_classic_connected(addr_bytes, classic_profile_id);
+        slots::set_classic_connected(&addr_bytes, classic_profile_id);
 
         // --- Persist link key to flash after successful connect ---
         {
@@ -605,12 +777,13 @@ where
                 link_keys.borrow().load(&target_addr)
             };
             if let Some(ki) = key_info {
-                let (scan_name, scan_name_len) =
-                    lookup_scan_name(addr_bytes).unwrap_or(([0u8; 32], 0));
+                let (scan_name, scan_name_len) = lookup_scan_device(&addr_bytes)
+                    .map(|d| (d.name, d.name_len))
+                    .unwrap_or(([0u8; 32], 0));
                 let mut f = flash_mutex.lock().await;
                 match bonding::store_classic_bond(
                     &mut f,
-                    addr_bytes,
+                    &addr_bytes,
                     &ki.key,
                     ki.key_type,
                     classic_profile_id,
@@ -624,7 +797,7 @@ where
                         info!("[classic] Bond persisted to flash slot {}", slot);
                         let _ = crate::ble_state::BLE_EVENT_CHANNEL.try_send(
                             crate::ble_state::BleEvent::BondStored {
-                                address: *addr_bytes,
+                                address: addr_bytes,
                                 profile_id: classic_profile_id,
                             },
                         );
@@ -634,16 +807,16 @@ where
             }
         }
 
-        // --- Configure sniff mode for steady report delivery ---
-        // Without sniff, BT Classic delivers HID reports in bursts (3-5 reports
-        // per burst, 32-44ms gaps). Sniff mode forces regular polling at ~91Hz
-        // (11.25ms interval), matching the real MT2's native USB report rate.
+        let profile = DeviceProfile::from_id(classic_profile_id);
+        let boot_mode = profile.uses_classic_boot_protocol();
+
+        // --- Link policy / sniff mode ---
         {
             use bt_classic_host::link_policy::{
                 SniffMode, SniffSubrating, WriteLinkPolicySettings, LINK_POLICY_ENABLE_SNIFF,
             };
 
-            // Enable sniff mode in link policy
+            // Enable sniff mode in link policy so the peripheral may enter it.
             match controller
                 .exec(&WriteLinkPolicySettings::new(
                     handle,
@@ -658,35 +831,45 @@ where
                 ),
             }
 
-            // Request sniff mode: ~91Hz (11.25ms = 18 slots of 0.625ms)
-            // sniff_attempt=4: listen for 4 slots per sniff interval
-            // sniff_timeout=1: minimal extra window after receiving
-            match controller.exec(&SniffMode::new(handle, 18, 18, 4, 1)).await {
-                Ok(_) => info!("[classic] Sniff mode requested (interval=18 slots / 11.25ms)"),
-                Err(e) => warn!(
-                    "[classic] Failed to request sniff mode: {:?}",
-                    defmt::Debug2Format(&e)
-                ),
-            }
+            // Magic Trackpad 2 only: force a short sniff interval for steady
+            // report delivery. Without sniff, BT Classic delivers HID reports
+            // in bursts (3-5 reports per burst, 32-44ms gaps). Sniff mode
+            // forces regular polling at ~91Hz (11.25ms interval), matching
+            // the real MT2's native USB report rate.
+            //
+            // Keyboards and mice manage their own sniff schedule; forcing an
+            // 11.25ms interval on a keyboard would only drain its battery.
+            if !boot_mode {
+                // Request sniff mode: ~91Hz (11.25ms = 18 slots of 0.625ms)
+                // sniff_attempt=4: listen for 4 slots per sniff interval
+                // sniff_timeout=1: minimal extra window after receiving
+                match controller.exec(&SniffMode::new(handle, 18, 18, 4, 1)).await {
+                    Ok(_) => info!("[classic] Sniff mode requested (interval=18 slots / 11.25ms)"),
+                    Err(e) => warn!(
+                        "[classic] Failed to request sniff mode: {:?}",
+                        defmt::Debug2Format(&e)
+                    ),
+                }
 
-            // Layer Sniff Subrating on top of the base sniff interval so the
-            // link manager can stretch the effective interval during idle.
-            // max_latency=800 slots = 500ms: the peer may skip up to ~44 base
-            // sniff slots between listens when no data is flowing, cutting
-            // peripheral radio-on time substantially. Traffic collapses the
-            // subrating back to the base 11.25ms interval automatically, so
-            // active-use latency is unchanged.
-            match controller
-                .exec(&SniffSubrating::new(handle, 800, 0, 0))
-                .await
-            {
-                Ok(_) => info!("[classic] Sniff subrating enabled (max_latency=800 / 500ms)"),
-                // Many HID peers (including the Magic Trackpad 2) don't implement
-                // sniff subrating; the base sniff interval still applies.
-                Err(e) => info!(
-                    "[classic] Sniff subrating not supported by peer: {:?}",
-                    defmt::Debug2Format(&e)
-                ),
+                // Layer Sniff Subrating on top of the base sniff interval so the
+                // link manager can stretch the effective interval during idle.
+                // max_latency=800 slots = 500ms: the peer may skip up to ~44 base
+                // sniff slots between listens when no data is flowing, cutting
+                // peripheral radio-on time substantially. Traffic collapses the
+                // subrating back to the base 11.25ms interval automatically, so
+                // active-use latency is unchanged.
+                match controller
+                    .exec(&SniffSubrating::new(handle, 800, 0, 0))
+                    .await
+                {
+                    Ok(_) => info!("[classic] Sniff subrating enabled (max_latency=800 / 500ms)"),
+                    // Many HID peers (including the Magic Trackpad 2) don't implement
+                    // sniff subrating; the base sniff interval still applies.
+                    Err(e) => info!(
+                        "[classic] Sniff subrating not supported by peer: {:?}",
+                        defmt::Debug2Format(&e)
+                    ),
+                }
             }
         }
 
@@ -700,6 +883,8 @@ where
                 "[classic] Failed to open HID channels: {:?}",
                 defmt::Debug2Format(&e)
             );
+            disconnect_link(controller, handle).await;
+            slots::set_classic_disconnected();
             Timer::after_secs(5).await;
             continue 'connect;
         }
@@ -708,6 +893,7 @@ where
         info!("[classic] Waiting for HID channels to open...");
         let mut acl_buf = [0u8; 512];
         let mut attempts = 0u16;
+        let mut setup_failed = false;
         while !hid.is_ready(&l2cap) {
             let mut rx = [0u8; 259];
             let rx_ref = &mut rx[..];
@@ -728,7 +914,14 @@ where
                         );
                     }
                 }
-                Ok(_) => {} // Ignore non-ACL during channel setup
+                Ok(bt_hci::ControllerToHostPacket::Event(event))
+                    if event.kind == bt_hci::event::EventKind::DisconnectionComplete =>
+                {
+                    error!("[classic] Disconnected during HID channel setup");
+                    setup_failed = true;
+                    break;
+                }
+                Ok(_) => {} // Ignore other non-ACL during channel setup
                 Err(_) => {
                     Timer::after_millis(10).await;
                 }
@@ -736,66 +929,98 @@ where
             attempts += 1;
             if attempts > 5000 {
                 error!("[classic] Timeout waiting for HID channels");
-                Timer::after_secs(5).await;
-                continue 'connect;
+                disconnect_link(controller, handle).await;
+                setup_failed = true;
+                break;
+            }
+        }
+        if setup_failed {
+            slots::set_classic_disconnected();
+            Timer::after_secs(5).await;
+            continue 'connect;
+        }
+
+        // --- Per-profile session setup ---
+        if boot_mode {
+            info!("[classic] HID channels open! Selecting Boot Protocol...");
+            // Boot Protocol gives fixed keyboard/mouse report layouts we can
+            // parse without the SDP HID descriptor. A device that lacks boot
+            // mode answers with a HANDSHAKE error and stays in Report
+            // Protocol; most keyboards use the same layout for Report ID 1
+            // there too, so input still works.
+            if let Err(e) = hid.set_protocol_boot(&l2cap, controller).await {
+                warn!(
+                    "[classic] SET_PROTOCOL(Boot) failed: {:?}",
+                    defmt::Debug2Format(&e)
+                );
+            }
+            crate::rpc_log::info("Classic HID device ready (boot protocol)");
+        } else {
+            info!("[classic] HID channels open! Activating multitouch...");
+
+            // --- Activate Magic Trackpad 2 multitouch ---
+            // BT Classic MT enable: SET_REPORT(Feature, report_id=0xF1, data={0x02, 0x01})
+            // Matches the Linux kernel's magicmouse_bt_enable() exactly.
+            if let Err(e) = hid
+                .set_report(&l2cap, controller, ReportType::Feature, 0xF1, &[0x02, 0x01])
+                .await
+            {
+                warn!(
+                    "[classic] Failed to enable multitouch: {:?}",
+                    defmt::Debug2Format(&e)
+                );
+            } else {
+                info!("[classic] Multitouch enabled!");
+            }
+
+            // --- Initial battery probe (Report ID 0x90, Input) ---
+            // Real MT2 responds with 2 bytes: [flags, capacity] — see the IF0 HID
+            // descriptor in notes/magic-mouse (Power Device / Battery System collection).
+            // Response arrives asynchronously on the control channel and is decoded
+            // in the report loop below. Subsequent polls are driven by `battery_ticker`.
+            if let Err(e) = hid
+                .get_report(&l2cap, controller, ReportType::Input, 0x90)
+                .await
+            {
+                warn!(
+                    "[classic] Battery GET_REPORT failed: {:?}",
+                    defmt::Debug2Format(&e)
+                );
             }
         }
 
-        info!("[classic] HID channels open! Activating multitouch...");
-
-        // --- Activate Magic Trackpad 2 multitouch ---
-        // BT Classic MT enable: SET_REPORT(Feature, report_id=0xF1, data={0x02, 0x01})
-        // Matches the Linux kernel's magicmouse_bt_enable() exactly.
-        if let Err(e) = hid
-            .set_report(&l2cap, controller, ReportType::Feature, 0xF1, &[0x02, 0x01])
-            .await
-        {
-            warn!(
-                "[classic] Failed to enable multitouch: {:?}",
-                defmt::Debug2Format(&e)
-            );
-        } else {
-            info!("[classic] Multitouch enabled!");
-        }
-
-        // --- Initial battery probe (Report ID 0x90, Input) ---
-        // Real MT2 responds with 2 bytes: [flags, capacity] — see the IF0 HID
-        // descriptor in notes/magic-mouse (Power Device / Battery System collection).
-        // Response arrives asynchronously on the control channel and is decoded
-        // in the report loop below. Subsequent polls are driven by `battery_ticker`.
-        if let Err(e) = hid
-            .get_report(&l2cap, controller, ReportType::Input, 0x90)
-            .await
-        {
-            warn!(
-                "[classic] Battery GET_REPORT failed: {:?}",
-                defmt::Debug2Format(&e)
-            );
-        }
-
         // --- Main HID report loop ---
-        info!("[classic] === CLASSIC HID SESSION ACTIVE ===");
-        info!("[classic] Listening for touch reports...");
+        info!("[classic] === CLASSIC HID SESSION ACTIVE ({}) ===", profile);
         let _ = crate::ble_state::BLE_EVENT_CHANNEL.try_send(
             crate::ble_state::BleEvent::StateChanged(crate::protocol::ConnectionState::Connected),
         );
 
         // Poll MT2 battery every 60s (matches hid-magicmouse.c USB_BATTERY_TIMEOUT_SEC).
+        // Boot-mode devices have no battery report we can read; the tick is
+        // ignored for them.
         let mut battery_ticker = Ticker::every(Duration::from_secs(60));
+
+        // Whether we tear the link down ourselves (user command) vs. the
+        // peer/controller dropping it.
+        let mut local_disconnect = false;
 
         let mut report = bt_classic_host::HidReport::new();
         loop {
             let mut rx = [0u8; 259];
             let rx_ref = &mut rx[..];
-            match select3(
+            match select4(
                 controller.read(rx_ref),
                 CLASSIC_CMD_CHANNEL.receive(),
                 battery_ticker.next(),
+                crate::ble_hid::KEYBOARD_LED_SIGNAL.wait(),
             )
             .await
             {
-                Either3::Third(()) => {
-                    // Periodic battery poll
+                Either4::Third(()) => {
+                    if boot_mode {
+                        continue;
+                    }
+                    // Periodic MT2 battery poll
                     if let Err(e) = hid
                         .get_report(&l2cap, controller, ReportType::Input, 0x90)
                         .await
@@ -807,26 +1032,67 @@ where
                     }
                     continue;
                 }
-                Either3::Second(ClassicCommand::Disconnect) => {
+                Either4::Fourth(leds) => {
+                    // Host changed Caps/Num/Scroll Lock: mirror it on the
+                    // keyboard's LEDs via a boot-protocol Output report.
+                    if boot_mode {
+                        if let Err(e) = hid
+                            .send_output_report(&l2cap, controller, 0x01, &[leds])
+                            .await
+                        {
+                            warn!(
+                                "[classic] LED output report failed: {:?}",
+                                defmt::Debug2Format(&e)
+                            );
+                        }
+                    }
+                    continue;
+                }
+                Either4::Second(ClassicCommand::Disconnect) => {
                     info!("[classic] Disconnect command received");
+                    local_disconnect = true;
                     break;
                 }
-                Either3::Second(ClassicCommand::ClearBond { address }) => {
+                Either4::Second(ClassicCommand::ClearBond { address }) => {
                     let addr = bt_hci::param::BdAddr::new(address);
                     use bt_classic_host::LinkKeyStore;
                     link_keys.borrow_mut().remove(&addr);
                     info!("[classic] ClearBond: dropped link key for {:?}", addr);
                     if addr.raw() == target_addr.raw() {
                         info!("[classic] ClearBond targets active device, disconnecting");
+                        local_disconnect = true;
                         break;
                     }
                     continue;
                 }
-                Either3::Second(_) => {
-                    // Ignore other commands (Scan/Connect) while connected
+                Either4::Second(ClassicCommand::UpdateProfile {
+                    address,
+                    profile_id,
+                }) => {
+                    if address != addr_bytes {
+                        continue;
+                    }
+                    let new_profile = DeviceProfile::from_id(profile_id);
+                    classic_profile_id = profile_id;
+                    slots::CLASSIC_PROFILE.store(profile_id, Ordering::Relaxed);
+                    if new_profile.uses_classic_boot_protocol() != boot_mode {
+                        // The HID session setup differs (boot vs. MT2 flow):
+                        // reconnect so the new profile takes effect now.
+                        info!(
+                            "[classic] Profile changed to {:?}, reconnecting to apply",
+                            new_profile
+                        );
+                        crate::rpc_log::info("Profile changed, reconnecting Classic device");
+                        local_disconnect = true;
+                        break;
+                    }
                     continue;
                 }
-                Either3::First(Ok(bt_hci::ControllerToHostPacket::Acl(_acl))) => {
+                Either4::Second(_) => {
+                    // Ignore other commands (Scan/Connect/ScanStop) while connected
+                    continue;
+                }
+                Either4::First(Ok(bt_hci::ControllerToHostPacket::Acl(_acl))) => {
                     // rx[0] = HCI type indicator (0x02); ACL header starts at rx[1]
                     let handle_and_flags = u16::from_le_bytes([rx[1], rx[2]]);
                     let data_len = u16::from_le_bytes([rx[3], rx[4]]) as usize;
@@ -838,62 +1104,70 @@ where
                     {
                         Ok(Some((channel_idx, data_len))) => {
                             // L2CAP data arrived on a HID channel
-                            if hid.process_data(channel_idx, &acl_buf[..data_len], &mut report) {
-                                // Got a HID report from the MT2.
-                                // Report ID 0x31 = BT multitouch data (4-byte header + N*9 touch points)
-                                // Other report IDs are status/control — log but don't forward yet.
-                                let report_id = if report.len > 0 { report.data[0] } else { 0 };
+                            if !hid.process_data(channel_idx, &acl_buf[..data_len], &mut report) {
+                                continue;
+                            }
+                            if boot_mode {
+                                // Boot Protocol: Report ID 1 = keyboard, 2 = mouse.
+                                if report.report_type == ReportType::Input {
+                                    forward_boot_report(parse_boot_report(
+                                        &report.data[..report.len],
+                                    ));
+                                }
+                                continue;
+                            }
 
-                                if report_id == 0x31 && report.len >= 4 {
-                                    // Touch report — forward full BT report for reclocked passthrough
-                                    let n_fingers = (report.len - 4) / 9;
-                                    static MT2_LOG_COUNT: portable_atomic::AtomicU8 =
-                                        portable_atomic::AtomicU8::new(0);
-                                    let log_n = MT2_LOG_COUNT.load(Ordering::Relaxed);
-                                    if log_n < 10 {
-                                        MT2_LOG_COUNT.store(log_n + 1, Ordering::Relaxed);
-                                        info!(
-                                            "[classic] MT2 report #{}: fingers={} len={}",
-                                            log_n, n_fingers, report.len
-                                        );
-                                    }
+                            // Magic Trackpad 2 session.
+                            // Report ID 0x31 = BT multitouch data (4-byte header + N*9 touch points)
+                            // Other report IDs are status/control — log but don't forward yet.
+                            let report_id = if report.len > 0 { report.data[0] } else { 0 };
 
-                                    let mut event = HidReportEvent::new();
-                                    event.report_type = HidReportType::Mouse;
-                                    event.profile = DeviceProfile::MagicTrackpad;
-                                    event.slot_index = 3;
-                                    event.report_id = 0x31;
-                                    let copy_len = report.len.min(event.data.len());
-                                    event.data[..copy_len]
-                                        .copy_from_slice(&report.data[..copy_len]);
-                                    event.len = copy_len;
-                                    match HID_REPORT_CHANNEL.try_send(event) {
-                                        Ok(()) => {}
-                                        Err(_) => {
-                                            debug!(
-                                                "[classic] HID channel full, dropping MT2 report"
-                                            );
-                                        }
-                                    }
-                                } else if report_id == 0x90 && report.len >= 3 {
-                                    // Battery report: [0x90, flags, capacity]
-                                    // flags bits: 0=AC present, 1=charging, 2=discharging
-                                    let flags = report.data[1];
-                                    let capacity = report.data[2];
+                            if report_id == 0x31 && report.len >= 4 {
+                                // Touch report — forward full BT report for reclocked passthrough
+                                let n_fingers = (report.len - 4) / 9;
+                                static MT2_LOG_COUNT: portable_atomic::AtomicU8 =
+                                    portable_atomic::AtomicU8::new(0);
+                                let log_n = MT2_LOG_COUNT.load(Ordering::Relaxed);
+                                if log_n < 10 {
+                                    MT2_LOG_COUNT.store(log_n + 1, Ordering::Relaxed);
                                     info!(
-                                        "[classic] Battery: capacity={} flags=0x{:02x}",
-                                        capacity, flags
-                                    );
-                                    crate::ble_hid::update_classic_battery_level(capacity);
-                                } else {
-                                    // Log non-touch reports for debugging
-                                    debug!(
-                                        "[classic] HID report id=0x{:02x} len={} data={:02x}",
-                                        report_id,
-                                        report.len,
-                                        &report.data[..report.len.min(16)]
+                                        "[classic] MT2 report #{}: fingers={} len={}",
+                                        log_n, n_fingers, report.len
                                     );
                                 }
+
+                                let mut event = HidReportEvent::new();
+                                event.report_type = HidReportType::Mouse;
+                                event.profile = DeviceProfile::MagicTrackpad;
+                                event.slot_index = crate::ble_hid::CLASSIC_SLOT_INDEX;
+                                event.report_id = 0x31;
+                                let copy_len = report.len.min(event.data.len());
+                                event.data[..copy_len].copy_from_slice(&report.data[..copy_len]);
+                                event.len = copy_len;
+                                match HID_REPORT_CHANNEL.try_send(event) {
+                                    Ok(()) => {}
+                                    Err(_) => {
+                                        debug!("[classic] HID channel full, dropping MT2 report");
+                                    }
+                                }
+                            } else if report_id == 0x90 && report.len >= 3 {
+                                // Battery report: [0x90, flags, capacity]
+                                // flags bits: 0=AC present, 1=charging, 2=discharging
+                                let flags = report.data[1];
+                                let capacity = report.data[2];
+                                info!(
+                                    "[classic] Battery: capacity={} flags=0x{:02x}",
+                                    capacity, flags
+                                );
+                                crate::ble_hid::update_classic_battery_level(capacity);
+                            } else {
+                                // Log non-touch reports for debugging
+                                debug!(
+                                    "[classic] HID report id=0x{:02x} len={} data={:02x}",
+                                    report_id,
+                                    report.len,
+                                    &report.data[..report.len.min(16)]
+                                );
                             }
                         }
                         Ok(None) => {} // Signaling or fragment, handled internally
@@ -902,21 +1176,24 @@ where
                         }
                     }
                 }
-                Either3::First(Ok(bt_hci::ControllerToHostPacket::Event(event))) => {
+                Either4::First(Ok(bt_hci::ControllerToHostPacket::Event(event))) => {
                     // Handle disconnection during active session
                     if event.kind == bt_hci::event::EventKind::DisconnectionComplete {
                         error!("[classic] Disconnected!");
                         break;
                     }
                 }
-                Either3::First(Ok(_)) => {}
-                Either3::First(Err(_)) => {
+                Either4::First(Ok(_)) => {}
+                Either4::First(Err(_)) => {
                     Timer::after_millis(1).await;
                 }
             }
         }
 
         // Disconnected — clean up and reconnect
+        if local_disconnect {
+            disconnect_link(controller, handle).await;
+        }
         warn!("[classic] Classic HID session ended, will reconnect...");
         slots::set_classic_disconnected();
         crate::ble_hid::clear_classic_battery_level();
@@ -927,4 +1204,44 @@ where
         // Brief delay before reconnect attempt
         Timer::after_secs(2).await;
     } // end of main Classic connection loop
+}
+
+/// Called by the Classic host stack when pairing needs the user's help.
+///
+/// Forwards the prompt to the CLI/web UI over RPC (as a log line and a
+/// structured `PairingPrompt` event) so the user knows what to type on the
+/// keyboard being paired.
+fn on_pairing_prompt(addr: &bt_hci::param::BdAddr, prompt: bt_classic_host::PairingPrompt) {
+    use bt_classic_host::PairingPrompt;
+    use core::fmt::Write as _;
+
+    let address: [u8; 6] = addr.raw().try_into().unwrap_or([0u8; 6]);
+    let mut msg = heapless::String::<80>::new();
+    let (passkey, legacy_pin) = match prompt {
+        PairingPrompt::PasskeyDisplay(passkey) => {
+            info!("[classic] Passkey to type on the peer: {:06}", passkey);
+            let _ = core::write!(
+                msg,
+                "Type passkey {:06} on the keyboard, then press Enter",
+                passkey
+            );
+            (passkey, false)
+        }
+        PairingPrompt::LegacyPin(pin) => {
+            info!("[classic] Legacy PIN pairing, PIN={}", pin);
+            let _ = core::write!(
+                msg,
+                "Legacy pairing: type PIN {} on the keyboard, then Enter",
+                pin
+            );
+            (pin.parse::<u32>().unwrap_or(0), true)
+        }
+    };
+    crate::rpc_log::info(msg.as_str());
+    let _ =
+        crate::ble_state::BLE_EVENT_CHANNEL.try_send(crate::ble_state::BleEvent::PairingPrompt {
+            address,
+            passkey,
+            legacy_pin,
+        });
 }

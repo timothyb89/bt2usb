@@ -575,12 +575,19 @@ async fn connection_manager_loop<
                         *loaded_bonds = new_bonds;
                     }
                 }
-                // Also notify the BLE slot if connected (Classic doesn't use slot commands)
+                // Also notify the connected slot so the change applies live
                 if transport_type == crate::ble_state::TransportType::Ble {
                     if let Some(slot) = slots::find_slot_by_address(&address) {
                         let _ = SLOT_CMD_CHANNELS[slot]
                             .try_send(SlotCommand::UpdateProfile(profile_id));
                     }
+                } else {
+                    let _ = CLASSIC_CMD_CHANNEL.try_send(
+                        crate::ble_state::ClassicCommand::UpdateProfile {
+                            address,
+                            profile_id,
+                        },
+                    );
                 }
             }
 

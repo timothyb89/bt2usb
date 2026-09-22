@@ -52,6 +52,11 @@ pub enum HandshakeResult {
     FatalError = 0x0F,
 }
 
+/// SET_PROTOCOL / GET_PROTOCOL parameter: Boot Protocol mode.
+pub const PROTOCOL_BOOT: u8 = 0x00;
+/// SET_PROTOCOL / GET_PROTOCOL parameter: Report Protocol mode.
+pub const PROTOCOL_REPORT: u8 = 0x01;
+
 /// L2CAP PSM for HID Control channel.
 pub const PSM_HID_CONTROL: u16 = 0x0011;
 /// L2CAP PSM for HID Interrupt channel.
