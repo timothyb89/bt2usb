@@ -122,50 +122,32 @@ impl embassy_usb::class::hid::RequestHandler for ProbeRequestHandler {
 
 // ============ Detection Logic ============
 
-/// Signals that name the host outright, safe to act on the moment they appear.
-///
-/// Only Windows has unambiguous positive markers here. Linux's SET_IDLE is
-/// also sent by Windows, so it can only be trusted once the probe window has
-/// closed without a Windows marker — see `evaluate_os`.
-fn evaluate_os_definite() -> Option<DetectedOs> {
-    // Windows requests String 0xEE (MS OS String Descriptor).
-    if PROBE_STRING_0X_EE.load(Ordering::Relaxed) {
-        return Some(DetectedOs::Windows);
-    }
-    // Windows does 2+ bus resets before SET_ADDRESS; Linux and macOS do 1.
-    // This catches Windows even when String 0xEE is cached in the registry.
-    if PROBE_MULTI_RESET.load(Ordering::Relaxed) {
-        return Some(DetectedOs::Windows);
-    }
-    None
-}
-
 /// Evaluate the collected fingerprinting signals and determine the host OS.
-///
-/// Positive signals are tested before the macOS inference, which rests on two
-/// signals *not* arriving. Absence is the weakest evidence we have: it is
-/// also what a slow host looks like, and what a host that cached our
-/// descriptors from an earlier enumeration looks like. Ranking it above the
-/// bus-reset count meant a Windows box with a warm descriptor cache came up
-/// as a Mac, and stayed that way. Only call this once the probe window has
-/// closed.
 fn evaluate_os() -> DetectedOs {
-    if let Some(os) = evaluate_os_definite() {
-        return os;
+    // Definite signal: Windows requests String 0xEE (MS OS String Descriptor)
+    if PROBE_STRING_0X_EE.load(Ordering::Relaxed) {
+        return DetectedOs::Windows;
     }
 
     let lang_id = PROBE_LANG_ID_REQUESTED.load(Ordering::Relaxed);
     let set_idle = PROBE_SET_IDLE_RECEIVED.load(Ordering::Relaxed);
+    let multi_reset = PROBE_MULTI_RESET.load(Ordering::Relaxed);
+
+    // macOS skips LangID (String 0) and doesn't send SET_IDLE for vendor HID
+    if !lang_id && !set_idle {
+        return DetectedOs::MacOs;
+    }
+
+    // Windows does 2+ bus resets before SET_ADDRESS; Linux and macOS do 1.
+    // This catches Windows even when String 0xEE is cached in the registry.
+    if multi_reset {
+        return DetectedOs::Windows;
+    }
 
     // Linux sends SET_IDLE and requests LangID, but never String 0xEE
     // and only does a single bus reset.
     if set_idle {
         return DetectedOs::Linux;
-    }
-
-    // macOS skips LangID (String 0) and doesn't send SET_IDLE for vendor HID.
-    if !lang_id {
-        return DetectedOs::MacOs;
     }
 
     DetectedOs::Unknown
@@ -229,7 +211,9 @@ async fn probe_eval_task(_writer: HidWriter<'static, Driver<'static, USB>, 8>) {
     for _ in 0..10 {
         Timer::after(Duration::from_millis(50)).await;
 
-        if let Some(os) = evaluate_os_definite() {
+        // Windows: String 0xEE is a definite signal — commit immediately
+        if PROBE_STRING_0X_EE.load(Ordering::Relaxed) {
+            let os = evaluate_os();
             info!("[probe] Definite signal -> {}", os);
             commit_and_reset(os).await;
         }
@@ -244,13 +228,11 @@ async fn probe_eval_task(_writer: HidWriter<'static, Driver<'static, USB>, 8>) {
         PROBE_MULTI_RESET.load(Ordering::Relaxed),
     );
 
-    // At T+500ms: commit only on a signal we have actually seen. The macOS
-    // call is made from two signals *not* arriving, which this early is
-    // indistinguishable from a host that simply hasn't sent them yet, so it
-    // waits for the full window below.
-    if PROBE_SET_IDLE_RECEIVED.load(Ordering::Relaxed) {
-        info!("[probe] SET_IDLE without String 0xEE at 500ms -> Linux");
-        commit_and_reset(DetectedOs::Linux).await;
+    // At T+500ms: evaluate heuristic signals
+    let os = evaluate_os();
+    if os != DetectedOs::Unknown {
+        info!("[probe] Heuristic at 500ms -> {}", os);
+        commit_and_reset(os).await;
     }
 
     // Wait until T+1000ms hard timeout

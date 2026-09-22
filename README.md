@@ -273,10 +273,11 @@ That is the macOS personality: on a detected Mac the firmware emulates a Magic
 Trackpad 2, so the USB device reports Apple's vendor ID. Seeing it on another
 host means the boot-time OS probe guessed wrong.
 
-The probe fingerprints the host from how it enumerates USB. A host that has
-already cached the device's descriptors can skip the requests the probe relies
-on, and the absence of those requests is also what a Mac looks like. Check the
-"Host OS" field (web UI, or `bt2usb-cli status`) to see what was detected.
+The probe fingerprints the host from how it enumerates USB, and macOS is
+inferred from requests the host does *not* make. A host that has already
+cached the device's descriptors can skip those same requests, so it is a
+guess that can go wrong. Check the "Host OS" field (web UI, or
+`bt2usb-cli status`) to see what was detected.
 
 To pin it, set the override and restart:
 
