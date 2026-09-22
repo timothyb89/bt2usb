@@ -300,7 +300,11 @@ where
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::InquiryCancel>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::AcceptConnectionRequest>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::RejectConnectionRequest>
-        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteScanEnable>,
+        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteScanEnable>
+        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::ExitSniffMode>
+        + bt_hci::controller::ControllerCmdSync<
+            bt_classic_host::link_policy::WriteDefaultLinkPolicySettings,
+        >,
 {
     info!("[classic] Classic BT task started");
 
@@ -406,6 +410,29 @@ where
             Ok(_) => info!("[classic] Page scan enabled (connectable)"),
             Err(e) => warn!(
                 "[classic] WriteScanEnable failed: {:?}",
+                defmt::Debug2Format(&e)
+            ),
+        }
+    }
+
+    // --- Default link policy: allow role switch and sniff on new links ---
+    // Inbound links are accepted with Role::Central so we become master, as
+    // HID hosts do; the controller only performs that switch if the policy
+    // allows it. Sniff must be allowed so devices can save power when idle.
+    {
+        use bt_classic_host::link_policy::{
+            WriteDefaultLinkPolicySettings, LINK_POLICY_ENABLE_ROLE_SWITCH,
+            LINK_POLICY_ENABLE_SNIFF,
+        };
+        match controller
+            .exec(&WriteDefaultLinkPolicySettings::new(
+                LINK_POLICY_ENABLE_ROLE_SWITCH | LINK_POLICY_ENABLE_SNIFF,
+            ))
+            .await
+        {
+            Ok(_) => info!("[classic] Default link policy: role switch + sniff"),
+            Err(e) => warn!(
+                "[classic] WriteDefaultLinkPolicySettings failed: {:?}",
                 defmt::Debug2Format(&e)
             ),
         }
@@ -1010,6 +1037,22 @@ where
                         defmt::Debug2Format(&e)
                     ),
                 }
+            } else {
+                // Keyboards pick their own sniff interval. Offer sniff
+                // subrating so an idle keyboard can stretch it (up to 500ms)
+                // without changing the base interval; traffic collapses it
+                // back automatically. Latency while typing is handled by
+                // leaving sniff on input (see the report loop).
+                match controller
+                    .exec(&SniffSubrating::new(handle, 800, 0, 0))
+                    .await
+                {
+                    Ok(_) => info!("[classic] Sniff subrating offered (max_latency=800 / 500ms)"),
+                    Err(e) => info!(
+                        "[classic] Sniff subrating not supported by peer: {:?}",
+                        defmt::Debug2Format(&e)
+                    ),
+                }
             }
         }
 
@@ -1160,6 +1203,15 @@ where
         // peer/controller dropping it.
         let mut local_disconnect = false;
 
+        // Sniff tracking (boot-mode devices). A keyboard idling in sniff
+        // delivers each key only at a sniff anchor point, which reads as
+        // typing lag when its interval is long. Like Linux and Windows, we
+        // leave sniff as soon as input arrives; the device re-enters it on
+        // its own idle timer. `unsniff_pending` stops us re-issuing the
+        // command on every packet until the ModeChange confirms it.
+        let mut in_sniff = false;
+        let mut unsniff_pending = false;
+
         let mut report = bt_classic_host::HidReport::new();
         loop {
             let mut rx = [0u8; 259];
@@ -1270,6 +1322,23 @@ where
                                         &report.data[..report.len],
                                     ));
                                 }
+                                if in_sniff && !unsniff_pending {
+                                    // Input while sniffing: go active so the
+                                    // rest of this burst isn't paced by the
+                                    // sniff interval.
+                                    use bt_classic_host::link_policy::ExitSniffMode;
+                                    unsniff_pending = true;
+                                    match controller.exec(&ExitSniffMode::new(handle)).await {
+                                        Ok(_) => debug!("[classic] Exit sniff requested"),
+                                        Err(e) => {
+                                            debug!(
+                                                "[classic] ExitSniffMode failed: {:?}",
+                                                defmt::Debug2Format(&e)
+                                            );
+                                            unsniff_pending = false;
+                                        }
+                                    }
+                                }
                                 continue;
                             }
 
@@ -1333,10 +1402,31 @@ where
                     }
                 }
                 Either4::First(Ok(bt_hci::ControllerToHostPacket::Event(event))) => {
-                    // Handle disconnection during active session
-                    if event.kind == bt_hci::event::EventKind::DisconnectionComplete {
-                        error!("[classic] Disconnected!");
-                        break;
+                    match event.kind {
+                        // Handle disconnection during active session
+                        bt_hci::event::EventKind::DisconnectionComplete => {
+                            error!("[classic] Disconnected!");
+                            break;
+                        }
+                        // [status(1), handle(2), current_mode(1), interval(2)]
+                        // current_mode: 0 = Active, 1 = Hold, 2 = Sniff
+                        bt_hci::event::EventKind::ModeChange if event.data.len() >= 6 => {
+                            let status = event.data[0];
+                            let evt_handle =
+                                u16::from_le_bytes([event.data[1], event.data[2]]) & 0x0FFF;
+                            if status == 0 && evt_handle == handle.raw() {
+                                let mode = event.data[3];
+                                let interval = u16::from_le_bytes([event.data[4], event.data[5]]);
+                                in_sniff = mode == 0x02;
+                                unsniff_pending = false;
+                                info!(
+                                    "[classic] Mode change: {} (interval={} slots)",
+                                    if in_sniff { "sniff" } else { "active" },
+                                    interval
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Either4::First(Ok(_)) => {}
