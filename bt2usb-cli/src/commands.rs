@@ -92,6 +92,30 @@ pub fn print_event(event: &Event) {
                 format_address(address).bold()
             );
         }
+        Event::PairingPrompt {
+            passkey,
+            legacy_pin,
+            ..
+        } => {
+            let code = if *legacy_pin {
+                format!("{passkey:04}")
+            } else {
+                format!("{passkey:06}")
+            };
+            println!();
+            println!(
+                "  {} {}",
+                if *legacy_pin {
+                    "Type this PIN on the keyboard, then press Enter:"
+                } else {
+                    "Type this passkey on the keyboard, then press Enter:"
+                }
+                .yellow()
+                .bold(),
+                code.green().bold()
+            );
+            println!();
+        }
         Event::BatteryLevel { level } => {
             println!("  Battery: {}%", level.to_string().bold());
         }
@@ -111,6 +135,8 @@ pub fn profile_name(id: u8) -> &'static str {
         1 => "MX Master 3S",
         2 => "Full Scroll Dial",
         3 => "Full Scroll Dial 16-bit",
+        4 => "Magic Trackpad 2",
+        5 => "Keyboard",
         _ => "Unknown",
     }
 }

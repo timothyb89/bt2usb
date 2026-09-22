@@ -431,6 +431,44 @@ impl RequestHandler for HiresMouseRequestHandler {
     }
 }
 
+/// Keyboard request handler: captures LED output reports from the host.
+///
+/// The boot keyboard descriptor has no Report IDs, so the host's
+/// SET_REPORT(Output) arrives as `ReportId::Out(0)` with one byte of LED
+/// bits. We forward it to the Bluetooth keyboard via `KEYBOARD_LED_SIGNAL`.
+pub struct KeyboardRequestHandler;
+
+impl RequestHandler for KeyboardRequestHandler {
+    fn get_report(&mut self, id: ReportId, buf: &mut [u8]) -> Option<usize> {
+        match id {
+            // Report the last LED state the host set; 0 if none yet.
+            ReportId::Out(0) if !buf.is_empty() => {
+                buf[0] = KEYBOARD_LEDS.load(Ordering::Relaxed);
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
+    fn set_report(&mut self, id: ReportId, data: &[u8]) -> OutResponse {
+        if let (ReportId::Out(0), Some(&leds)) = (id, data.first()) {
+            KEYBOARD_LEDS.store(leds, Ordering::Relaxed);
+            debug!("Keyboard LEDs: 0x{:02X}", leds);
+            crate::ble_hid::KEYBOARD_LED_SIGNAL.signal(leds);
+        }
+        OutResponse::Accepted
+    }
+
+    fn set_idle_ms(&mut self, _id: Option<ReportId>, _dur: u32) {}
+
+    fn get_idle_ms(&mut self, _id: Option<ReportId>) -> Option<u32> {
+        None
+    }
+}
+
+/// Most recent keyboard LED bitmap set by the USB host.
+pub static KEYBOARD_LEDS: AtomicU8 = AtomicU8::new(0);
+
 /// Vendor-specific HID report descriptor for the RPC interface.
 ///
 /// Uses Vendor Defined usage page (0xFF00) with 64-byte input and output reports.

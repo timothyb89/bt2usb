@@ -97,6 +97,21 @@ impl HidClient {
         Ok(())
     }
 
+    /// Bind to HID channels the *remote* opened (inbound reconnection).
+    ///
+    /// When a bonded device reconnects on its own it opens the control and
+    /// interrupt channels itself; the L2CAP layer must have been told to
+    /// `accept_psm` both HID PSMs. Call this before `is_ready` until both
+    /// indices are known. A no-op for channels already bound.
+    pub fn adopt_channels<const CH: usize>(&mut self, l2cap: &L2capState<CH>) {
+        if self.control_channel.is_none() {
+            self.control_channel = l2cap.channel_index_by_psm(PSM_HID_CONTROL);
+        }
+        if self.interrupt_channel.is_none() {
+            self.interrupt_channel = l2cap.channel_index_by_psm(PSM_HID_INTERRUPT);
+        }
+    }
+
     /// Check if both HID channels are open.
     pub fn is_ready<const CH: usize>(&self, l2cap: &L2capState<CH>) -> bool {
         let ctrl_open = self
@@ -237,14 +252,87 @@ impl HidClient {
         l2cap: &L2capState<CH>,
         controller: &C,
     ) -> Result<(), Error<C::Error>> {
+        self.set_protocol(l2cap, controller, types::PROTOCOL_REPORT)
+            .await
+    }
+
+    /// Send SET_PROTOCOL (Boot Protocol) on the control channel.
+    ///
+    /// In Boot Protocol the device uses the fixed report layouts defined by
+    /// the HID profile (Report ID 1 = keyboard, Report ID 2 = mouse), so the
+    /// host can parse input without fetching the SDP HID descriptor. Devices
+    /// that don't support boot mode answer with a HANDSHAKE error and stay in
+    /// Report Protocol.
+    pub async fn set_protocol_boot<C: Controller, const CH: usize>(
+        &self,
+        l2cap: &L2capState<CH>,
+        controller: &C,
+    ) -> Result<(), Error<C::Error>> {
+        self.set_protocol(l2cap, controller, types::PROTOCOL_BOOT)
+            .await
+    }
+
+    async fn set_protocol<C: Controller, const CH: usize>(
+        &self,
+        l2cap: &L2capState<CH>,
+        controller: &C,
+        protocol: u8,
+    ) -> Result<(), Error<C::Error>> {
         let ctrl_idx = self.control_channel.ok_or(Error::InvalidState)?;
 
-        // HIDP SET_PROTOCOL: header byte only, param = 0x01 (Report Protocol)
-        let header = types::build_header(MessageType::SetProtocol as u8, 0x01);
+        // HIDP SET_PROTOCOL: header byte only, param = protocol (0=Boot, 1=Report)
+        let header = types::build_header(MessageType::SetProtocol as u8, protocol);
         l2cap.send_data(controller, ctrl_idx, &[header]).await?;
 
         #[cfg(feature = "defmt")]
-        defmt::info!("[hidp] SET_PROTOCOL Report Mode");
+        defmt::info!(
+            "[hidp] SET_PROTOCOL {}",
+            if protocol == types::PROTOCOL_BOOT {
+                "Boot Mode"
+            } else {
+                "Report Mode"
+            }
+        );
+
+        Ok(())
+    }
+
+    /// Send an Output report on the interrupt channel as a DATA message.
+    ///
+    /// This is how hosts normally push output reports such as keyboard LED
+    /// state: `DATA | Output` (0xA2) on the interrupt channel needs no
+    /// handshake, unlike SET_REPORT on the control channel. Matches the Linux
+    /// `hidp` driver's `hid_hw_output_report` path.
+    ///
+    /// `report_id`: The HID report ID (0 if the device doesn't use them —
+    /// then the ID byte is omitted).
+    /// `data`: Report data (after the report ID).
+    pub async fn send_output_report<C: Controller, const CH: usize>(
+        &self,
+        l2cap: &L2capState<CH>,
+        controller: &C,
+        report_id: u8,
+        data: &[u8],
+    ) -> Result<(), Error<C::Error>> {
+        let intr_idx = self.interrupt_channel.ok_or(Error::InvalidState)?;
+
+        // HIDP DATA (Output): [header, report_id?, data...]
+        let header = types::build_header(MessageType::Data as u8, ReportType::Output as u8);
+        let mut buf = [0u8; 258]; // header(1) + report_id(1) + max_data(256)
+        buf[0] = header;
+        let mut total = 1;
+        if report_id != 0 {
+            buf[1] = report_id;
+            total += 1;
+        }
+        let copy_len = data.len().min(buf.len() - total);
+        buf[total..total + copy_len].copy_from_slice(&data[..copy_len]);
+        total += copy_len;
+
+        l2cap.send_data(controller, intr_idx, &buf[..total]).await?;
+
+        #[cfg(feature = "defmt")]
+        defmt::debug!("[hidp] DATA Output id=0x{:02x} len={}", report_id, copy_len);
 
         Ok(())
     }

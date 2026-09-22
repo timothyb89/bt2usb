@@ -99,5 +99,28 @@ cmd! {
     }
 }
 
+cmd! {
+    /// Write Scan Enable (OGF=0x03, OCF=0x001A)
+    ///
+    /// Controls whether the local device answers inquiries and/or pages.
+    /// Page scan must be on for a bonded HID device to reconnect on its own
+    /// (keyboards page the host when a key is pressed after a link loss).
+    WriteScanEnable(CONTROL_BASEBAND, 0x001a) {
+        WriteScanEnableParams {
+            scan_enable: u8,
+        }
+        Return = ();
+    }
+}
+
+/// Scan Enable: no scans (not discoverable, not connectable).
+pub const SCAN_ENABLE_NONE: u8 = 0x00;
+/// Scan Enable: inquiry scan only (discoverable, not connectable).
+pub const SCAN_ENABLE_INQUIRY: u8 = 0x01;
+/// Scan Enable: page scan only (connectable, not discoverable).
+pub const SCAN_ENABLE_PAGE: u8 = 0x02;
+/// Scan Enable: inquiry and page scan (discoverable and connectable).
+pub const SCAN_ENABLE_INQUIRY_AND_PAGE: u8 = 0x03;
+
 /// Link policy setting bits.
 pub const LINK_POLICY_ENABLE_SNIFF: u16 = 0x0004;
