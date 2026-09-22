@@ -59,30 +59,6 @@ pub fn build_connection_request(id: u8, psm: u16, source_cid: u16) -> [u8; 8] {
     buf
 }
 
-/// Build a Connection Response signaling command.
-///
-/// Format: [code=0x03, id, len=8, 0, dcid, scid, result, status]
-/// `dest_cid` is our local CID for the new channel (0 when refusing),
-/// `source_cid` is the CID the remote asked us to use for it.
-pub fn build_connection_response(
-    id: u8,
-    dest_cid: u16,
-    source_cid: u16,
-    result: u16,
-    status: u16,
-) -> [u8; 12] {
-    let mut buf = [0u8; 12];
-    buf[0] = code::CONNECTION_RESPONSE;
-    buf[1] = id;
-    buf[2] = 8;
-    buf[3] = 0;
-    buf[4..6].copy_from_slice(&dest_cid.to_le_bytes());
-    buf[6..8].copy_from_slice(&source_cid.to_le_bytes());
-    buf[8..10].copy_from_slice(&result.to_le_bytes());
-    buf[10..12].copy_from_slice(&status.to_le_bytes());
-    buf
-}
-
 /// Build a Configuration Request signaling command with MTU option.
 ///
 /// Format: [code=0x04, id, len, 0, dcid, 0, flags, 0, mtu_type, mtu_len, mtu_lo, mtu_hi]
@@ -172,18 +148,6 @@ pub fn parse_signal_header(data: &[u8]) -> Option<(u8, u8, &[u8])> {
     let length = u16::from_le_bytes([data[2], data[3]]) as usize;
     let payload_end = (4 + length).min(data.len());
     Some((code, id, &data[4..payload_end]))
-}
-
-/// Parse a Connection Request payload from the remote.
-///
-/// Returns (psm, source_cid) — the remote's CID for the channel it wants.
-pub fn parse_connection_request(payload: &[u8]) -> Option<(u16, u16)> {
-    if payload.len() < 4 {
-        return None;
-    }
-    let psm = u16::from_le_bytes([payload[0], payload[1]]);
-    let scid = u16::from_le_bytes([payload[2], payload[3]]);
-    Some((psm, scid))
 }
 
 /// Parse a Connection Response payload.

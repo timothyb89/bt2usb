@@ -106,8 +106,7 @@ where
         + ControllerCmdSync<PinCodeRequestReply>
         + ControllerCmdSync<IoCapabilityRequestReply>
         + ControllerCmdSync<UserConfirmationRequestReply>
-        + ControllerCmdSync<UserPasskeyRequestNegativeReply>
-        + ControllerCmdSync<AcceptConnectionRequest>,
+        + ControllerCmdSync<UserPasskeyRequestNegativeReply>,
     L: LinkKeyStore,
 {
     /// Create a new runner.
@@ -192,62 +191,13 @@ where
             .map_err(Error::Command)?;
 
         // Now run the event loop until we reach Encrypted state or fail
-        self.run_until_encrypted(slot, false).await
-    }
-
-    /// Accept an inbound connection from `addr` (after a ConnectionRequest
-    /// event) and drive it through authentication and encryption.
-    ///
-    /// The caller decides whether to accept (typically: only bonded peers).
-    /// We stay in the peripheral role: a single HID link needs no role
-    /// switch, and skipping it avoids devices that refuse one. The peer
-    /// usually starts authentication and encryption itself; we request both
-    /// as well, tolerating "already in progress" errors, so the link reaches
-    /// the encrypted state whichever side drives it.
-    pub async fn accept(&mut self, addr: &BdAddr) -> Result<ConnHandle, Error<C::Error>> {
-        let slot = self
-            .resources
-            .connections
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| !s.active)
-            .map(|(i, _)| i)
-            .ok_or(Error::NoFreeSlots)?;
-
-        let conn = &mut self.resources.connections[slot];
-        conn.active = true;
-        conn.conn = ClassicConnection::new(*addr);
-        conn.conn.has_link_key = self.link_keys.borrow().load(addr).is_some();
-        self.resources.pairing[slot] = PairingContext::new(*addr);
-
-        conn.conn.set_connecting();
-        self.controller
-            .exec(&AcceptConnectionRequest::new(*addr, Role::Peripheral))
-            .await
-            .map_err(Error::Command)?;
-
-        self.run_until_encrypted(slot, true).await
-    }
-
-    /// Handle of the first active connection slot, if any. Useful for
-    /// tearing down a link after `accept`/`connect` failed part-way.
-    pub fn active_handle(&self) -> Option<ConnHandle> {
-        self.resources
-            .connections
-            .iter()
-            .find(|s| s.active)
-            .and_then(|s| s.conn.handle)
+        self.run_until_encrypted(slot).await
     }
 
     /// Run the HCI event loop until the given slot reaches Encrypted state.
-    ///
-    /// `inbound`: the peer initiated the ACL link and probably drives
-    /// authentication/encryption itself, so our own requests may be refused
-    /// as already in progress; those errors are logged, not fatal.
     async fn run_until_encrypted(
         &mut self,
         target_slot: usize,
-        inbound: bool,
     ) -> Result<ConnHandle, Error<C::Error>> {
         const MAX_HCI_PACKET_LEN: usize = 259;
         let mut rx = [0u8; MAX_HCI_PACKET_LEN];
@@ -280,21 +230,10 @@ where
 
                                         // Start authentication
                                         conn.conn.set_authenticating();
-                                        match self
-                                            .controller
+                                        self.controller
                                             .exec(&AuthenticationRequested::new(handle))
                                             .await
-                                        {
-                                            Ok(_) => {}
-                                            Err(_e) if inbound => {
-                                                #[cfg(feature = "defmt")]
-                                                defmt::info!(
-                                                    "[classic] AuthenticationRequested refused (peer already authenticating): {:?}",
-                                                    defmt::Debug2Format(&_e)
-                                                );
-                                            }
-                                            Err(e) => return Err(Error::Command(e)),
-                                        }
+                                            .map_err(Error::Command)?;
                                     }
                                     Err(_status) => {
                                         #[cfg(feature = "defmt")]
@@ -543,21 +482,10 @@ where
                                         // Enable encryption
                                         if let Some(handle) = conn.conn.handle {
                                             conn.conn.set_encrypting();
-                                            match self
-                                                .controller
+                                            self.controller
                                                 .exec(&SetConnectionEncryption::new(handle, true))
                                                 .await
-                                            {
-                                                Ok(_) => {}
-                                                Err(_e) if inbound => {
-                                                    #[cfg(feature = "defmt")]
-                                                    defmt::info!(
-                                                        "[classic] SetConnectionEncryption refused (peer already encrypting): {:?}",
-                                                        defmt::Debug2Format(&_e)
-                                                    );
-                                                }
-                                                Err(e) => return Err(Error::Command(e)),
-                                            }
+                                                .map_err(Error::Command)?;
                                         }
                                     }
                                     Err(_status) => {

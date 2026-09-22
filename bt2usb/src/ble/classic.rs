@@ -26,7 +26,7 @@ use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Instant, Ticker, Timer};
+use embassy_time::{Duration, Ticker, Timer};
 
 use crate::classic_hid::{cod_has_keyboard, cod_is_peripheral, parse_boot_report, BootReport};
 
@@ -297,10 +297,7 @@ where
         + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteInquiryMode>
         + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteSimplePairingMode>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::Inquiry>
-        + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::InquiryCancel>
-        + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::AcceptConnectionRequest>
-        + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::RejectConnectionRequest>
-        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteScanEnable>,
+        + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::InquiryCancel>,
 {
     info!("[classic] Classic BT task started");
 
@@ -391,26 +388,6 @@ where
         }
     }
 
-    // --- Enable page scan so bonded devices can reconnect on their own ---
-    // A Classic HID device with HIDReconnectInitiate (every keyboard) does
-    // not sit page-scanning after a link loss: it sleeps, and when a key is
-    // pressed it pages *the host*. Without page scan those pages go
-    // unanswered and the keyboard never comes back. Page scan only — the
-    // bridge does not need to be discoverable.
-    {
-        use bt_classic_host::link_policy::{WriteScanEnable, SCAN_ENABLE_PAGE};
-        match controller
-            .exec(&WriteScanEnable::new(SCAN_ENABLE_PAGE))
-            .await
-        {
-            Ok(_) => info!("[classic] Page scan enabled (connectable)"),
-            Err(e) => warn!(
-                "[classic] WriteScanEnable failed: {:?}",
-                defmt::Debug2Format(&e)
-            ),
-        }
-    }
-
     // Release the BLE manager: mask reconfiguration is done, so any LE
     // Create Connection from here on is safe. Do this unconditionally,
     // even on SetEventMask failure — otherwise BLE would deadlock waiting
@@ -437,9 +414,7 @@ where
         let mut runner = ClassicRunner::new(controller, &mut resources, &link_keys);
 
         // --- Resolve target address: auto-connect bond, or wait for command ---
-        // `inbound` is true when the peer paged us and we accepted its
-        // ConnectionRequest; false when we page the peer ourselves.
-        let (target_addr, inbound) = {
+        let target_addr = {
             // Re-read classic bonds from flash each cycle so that clears/stores
             // take effect without a reboot.
             let auto_bond_info = {
@@ -451,48 +426,25 @@ where
                     .map(|b| (b.addr, b.profile_id))
             };
 
-            // Only the Magic Trackpad 2 is paged by us: it stays page-scannable
-            // and does not reconnect on its own. Keyboards and other boot-mode
-            // devices reconnect by paging the host, so for them we listen.
-            let page_target = auto_bond_info.filter(|(_, profile_id)| {
-                !DeviceProfile::from_id(*profile_id).uses_classic_boot_protocol()
-            });
-
-            if let Some((addr_bytes, profile_id)) = page_target {
+            if let Some((addr_bytes, profile_id)) = auto_bond_info {
                 let addr = bt_hci::param::BdAddr::new(addr_bytes);
                 info!(
                     "[classic] Auto-connecting to bonded device: {:?} (profile: {:?})",
                     addr,
                     DeviceProfile::from_id(profile_id)
                 );
-                (addr, false)
+                addr
             } else {
-                // Idle: wait for a Connect command from RPC, or for a bonded
-                // device to page us (ConnectionRequest event).
-                match auto_bond_info {
-                    Some((addr_bytes, profile_id)) => info!(
-                        "[classic] Bonded {:?} ({:?}) reconnects on its own; listening (press a key)",
-                        addr_bytes,
-                        DeviceProfile::from_id(profile_id)
-                    ),
-                    None => info!(
-                        "[classic] No auto-connect Classic bond. Waiting for connect command..."
-                    ),
-                }
+                // No auto-connect bond — wait for a Connect command from RPC
+                info!("[classic] No auto-connect Classic bond. Waiting for connect command...");
                 loop {
-                    let mut idle_rx = [0u8; 259];
-                    match select(
-                        CLASSIC_CMD_CHANNEL.receive(),
-                        controller.read(&mut idle_rx[..]),
-                    )
-                    .await
-                    {
-                        Either::First(ClassicCommand::Connect { address }) => {
+                    match CLASSIC_CMD_CHANNEL.receive().await {
+                        ClassicCommand::Connect { address } => {
                             let addr = bt_hci::param::BdAddr::new(address);
                             info!("[classic] Connect command received for {:?}", addr);
-                            break (addr, false);
+                            break addr;
                         }
-                        Either::First(ClassicCommand::Scan) => {
+                        ClassicCommand::Scan => {
                             info!("[classic] Starting Inquiry scan...");
                             crate::rpc_log::info("Classic Inquiry scan starting (~10s)...");
 
@@ -695,69 +647,17 @@ where
                                 }
                             }
                         }
-                        Either::First(ClassicCommand::ClearBond { address }) => {
+                        ClassicCommand::ClearBond { address } => {
                             let addr = bt_hci::param::BdAddr::new(address);
                             use bt_classic_host::LinkKeyStore;
                             link_keys.borrow_mut().remove(&addr);
                             info!("[classic] ClearBond: dropped link key for {:?}", addr);
                         }
-                        Either::First(ClassicCommand::ScanStop) => {}
-                        Either::First(ClassicCommand::Disconnect) => {}
+                        ClassicCommand::ScanStop => {}
+                        ClassicCommand::Disconnect => {}
                         // Nothing connected; the new profile is read from
                         // flash when the next session starts.
-                        Either::First(ClassicCommand::UpdateProfile { .. }) => {}
-                        Either::Second(Ok(bt_hci::ControllerToHostPacket::Event(evt)))
-                            if evt.kind == bt_hci::event::EventKind::ConnectionRequest =>
-                        {
-                            // [bdaddr(6), class_of_device(3), link_type(1)]
-                            if evt.data.len() >= 10 {
-                                let mut a = [0u8; 6];
-                                a.copy_from_slice(&evt.data[0..6]);
-                                let addr = bt_hci::param::BdAddr::new(a);
-                                let link_type = evt.data[9];
-                                let bonded = {
-                                    use bt_classic_host::LinkKeyStore;
-                                    link_keys.borrow().load(&addr).is_some()
-                                };
-                                // Only bonded peers on an ACL link get in; anyone
-                                // else is told no (we're not discoverable, so this
-                                // is rare — a device we un-bonded, typically).
-                                if link_type == 0x01 && bonded {
-                                    info!(
-                                        "[classic] Inbound connection request from bonded {:?}",
-                                        addr
-                                    );
-                                    crate::rpc_log::info("Bonded Classic device reconnecting");
-                                    break (addr, true);
-                                }
-                                info!(
-                                    "[classic] Rejecting inbound connection from {:?} (link_type={}, bonded={})",
-                                    addr, link_type, bonded
-                                );
-                                use bt_hci::cmd::link_control::RejectConnectionRequest;
-                                use bt_hci::param::RejectReason;
-                                let reason = if bonded {
-                                    RejectReason::LimitedResources
-                                } else {
-                                    RejectReason::UnacceptableBdAddr
-                                };
-                                if let Err(e) = controller
-                                    .exec(&RejectConnectionRequest::new(addr, reason))
-                                    .await
-                                {
-                                    warn!(
-                                        "[classic] RejectConnectionRequest failed: {:?}",
-                                        defmt::Debug2Format(&e)
-                                    );
-                                }
-                            }
-                        }
-                        // Other events (NumberOfCompletedPackets from the BLE
-                        // side, mode changes for links we don't own) are noise.
-                        Either::Second(Ok(_)) => {}
-                        Either::Second(Err(_)) => {
-                            Timer::after_millis(10).await;
-                        }
+                        ClassicCommand::UpdateProfile { .. } => {}
                     }
                 }
             }
@@ -803,47 +703,7 @@ where
         // DisplayOnly host, which makes the controller generate a 6-digit
         // passkey for the user to type on the keyboard. The passkey is
         // surfaced through `on_pairing_prompt` to the CLI/web UI.
-        let handle = if inbound {
-            // The bonded device paged us (a key press after link loss). Its
-            // ConnectionRequest is accepted at HCI level here; the peer then
-            // authenticates with the stored link key and encrypts. Bounded so
-            // a peer that stalls half-way can't wedge the task.
-            runner.set_io_capability(bt_hci::param::IoCapability::NoInputNoOutput);
-            runner.set_pairing_prompt_handler(Some(on_pairing_prompt));
-            let _ = crate::ble_state::BLE_EVENT_CHANNEL.try_send(
-                crate::ble_state::BleEvent::StateChanged(
-                    crate::protocol::ConnectionState::Connecting,
-                ),
-            );
-            match embassy_time::with_timeout(Duration::from_secs(15), runner.accept(&target_addr))
-                .await
-            {
-                Ok(Ok(h)) => {
-                    info!("[classic] Inbound link encrypted! Handle={}", h.raw());
-                    let _ = crate::ble_state::BLE_EVENT_CHANNEL
-                        .try_send(crate::ble_state::BleEvent::PairingComplete);
-                    h
-                }
-                Ok(Err(e)) => {
-                    warn!(
-                        "[classic] Inbound connection failed: {:?}",
-                        defmt::Debug2Format(&e)
-                    );
-                    if let Some(h) = runner.active_handle() {
-                        disconnect_link(controller, h).await;
-                    }
-                    Timer::after_secs(1).await;
-                    continue 'connect;
-                }
-                Err(_) => {
-                    warn!("[classic] Timed out waiting for inbound link to encrypt");
-                    if let Some(h) = runner.active_handle() {
-                        disconnect_link(controller, h).await;
-                    }
-                    continue 'connect;
-                }
-            }
-        } else {
+        let handle = {
             const MAX_RETRIES: u8 = 5;
             let mut attempt = 0u8;
             let mut passkey_mode = false;
@@ -1017,14 +877,8 @@ where
         let mut l2cap = L2capState::<4>::new(handle);
         let mut hid = HidClient::new();
 
-        if inbound {
-            // A device that reconnects on its own also opens both HID
-            // channels itself (HID profile: the reconnect initiator opens
-            // L2CAP). Accept its requests instead of opening our own.
-            l2cap.accept_psm(bt_classic_host::hidp::PSM_HID_CONTROL);
-            l2cap.accept_psm(bt_classic_host::hidp::PSM_HID_INTERRUPT);
-            info!("[classic] Waiting for the device to open its HID L2CAP channels...");
-        } else if let Err(e) = hid.open_channels(&mut l2cap, controller).await {
+        info!("[classic] Opening HID L2CAP channels...");
+        if let Err(e) = hid.open_channels(&mut l2cap, controller).await {
             error!(
                 "[classic] Failed to open HID channels: {:?}",
                 defmt::Debug2Format(&e)
@@ -1038,29 +892,13 @@ where
         // --- Run L2CAP event loop until HID channels are open ---
         info!("[classic] Waiting for HID channels to open...");
         let mut acl_buf = [0u8; 512];
+        let mut attempts = 0u16;
         let mut setup_failed = false;
-        let setup_deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if inbound {
-                hid.adopt_channels(&l2cap);
-            }
-            if hid.is_ready(&l2cap) {
-                break;
-            }
-            if Instant::now() > setup_deadline {
-                error!("[classic] Timeout waiting for HID channels");
-                disconnect_link(controller, handle).await;
-                setup_failed = true;
-                break;
-            }
+        while !hid.is_ready(&l2cap) {
             let mut rx = [0u8; 259];
             let rx_ref = &mut rx[..];
-            // Bounded read so the deadline above is checked even when the
-            // peer goes quiet without dropping the link.
-            match embassy_time::with_timeout(Duration::from_millis(500), controller.read(rx_ref))
-                .await
-            {
-                Ok(Ok(bt_hci::ControllerToHostPacket::Acl(_acl))) => {
+            match controller.read(rx_ref).await {
+                Ok(bt_hci::ControllerToHostPacket::Acl(_acl)) => {
                     // rx[0] = HCI type indicator (0x02); ACL header starts at rx[1]
                     let handle_and_flags = u16::from_le_bytes([rx[1], rx[2]]);
                     let data_len = u16::from_le_bytes([rx[3], rx[4]]) as usize;
@@ -1076,18 +914,24 @@ where
                         );
                     }
                 }
-                Ok(Ok(bt_hci::ControllerToHostPacket::Event(event)))
+                Ok(bt_hci::ControllerToHostPacket::Event(event))
                     if event.kind == bt_hci::event::EventKind::DisconnectionComplete =>
                 {
                     error!("[classic] Disconnected during HID channel setup");
                     setup_failed = true;
                     break;
                 }
-                Ok(Ok(_)) => {} // Ignore other non-ACL during channel setup
-                Ok(Err(_)) => {
+                Ok(_) => {} // Ignore other non-ACL during channel setup
+                Err(_) => {
                     Timer::after_millis(10).await;
                 }
-                Err(_timeout) => {}
+            }
+            attempts += 1;
+            if attempts > 5000 {
+                error!("[classic] Timeout waiting for HID channels");
+                disconnect_link(controller, handle).await;
+                setup_failed = true;
+                break;
             }
         }
         if setup_failed {

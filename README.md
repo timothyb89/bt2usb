@@ -228,11 +228,6 @@ Pairing works like this:
    bridge always answers `0000`, so type `0000` and Enter on the keyboard when
    prompted.
 
-After the first pairing the keyboard reconnects on its own: when the bridge
-is unplugged and plugged back in (or the keyboard sleeps), press any key and
-the keyboard pages the bridge, which accepts connections from bonded devices.
-The bridge does not page keyboards itself, so there is nothing to click.
-
 Only one Classic device can be connected at a time, so a keyboard and a Magic
 Trackpad 2 can't be used together yet. Boot protocol carries the standard
 6-key report only: media keys, macros and n-key rollover are not forwarded.

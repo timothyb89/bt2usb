@@ -139,31 +139,26 @@ Idle
 
 ## Pairing model
 
-By default the stack advertises `NoInputNoOutput` IO capability, which
-selects "Just Works" SSP for all peers that support SSP. User confirmation
-requests are accepted automatically without numeric comparison.
-
-`ClassicRunner::set_io_capability(IoCapability::DisplayOnly)` switches to
-Passkey Entry against `KeyboardOnly` peers that require MITM protection: the
-controller generates a 6-digit passkey which is handed to the application via
-`set_pairing_prompt_handler` for display, and the user types it on the
-keyboard. Other peers still get Just Works.
+The stack always advertises `NoInputNoOutput` IO capability, which selects
+"Just Works" SSP for all peers that support SSP. User confirmation requests
+are accepted automatically without numeric comparison.
 
 For peers that fall back to legacy pairing, the stack responds with the PIN
 `"0000"`. This will only succeed if the device accepts that PIN. Legacy
 (pre-2.1) keyboards have no fixed PIN: the user must type `0000` followed by
 Enter on the keyboard when it is waiting to pair.
 
-Numeric comparison and OOB pairing are not supported.
+Neither passkey entry, numeric comparison, nor OOB pairing is supported.
 
 ## Limitations
 
-- **No numeric comparison or OOB**: pairing is Just Works, or Passkey Entry
-  with the host as the display side. The host never enters a passkey itself.
+- **"Just Works" only**: The `NoInputNoOutput` IO capability means no MITM
+  protection. Passkey entry, numeric comparison, and OOB methods are not
+  implemented.
 - **Legacy PIN is always `"0000"`**: Devices requiring a different PIN will
   fail to pair.
-- **Single connection per `ClassicRunner`**: `connect()`/`accept()` manage one
-  slot at a time. Running multiple concurrent connections requires multiple runner
+- **Single connection per `ClassicRunner`**: `connect()` manages one slot at a
+  time. Running multiple concurrent connections requires multiple runner
   instances and manual coordination.
 - **Basic L2CAP mode only**: Extended flow control and segmentation (ERTM/
   streaming mode) are not implemented. Devices that require these modes are not
@@ -172,12 +167,9 @@ Numeric comparison and OOB pairing are not supported.
   bytes are dropped during reassembly.
 - **Fixed-size channel table**: The number of L2CAP channels per connection is
   fixed at compile time. The allocator wraps around if exceeded.
-- **Inbound only for registered PSMs**: L2CAP Connection Requests from the
-  peer are refused unless the PSM was registered with
-  `L2capState::accept_psm` (the HID PSMs, for devices that reconnect on
-  their own). Inbound ACL links are accepted with `ClassicRunner::accept`
-  after the application sees a `ConnectionRequest` event; page scan must be
-  enabled (`link_policy::WriteScanEnable`) for the peer to reach us.
+- **No outbound L2CAP connection requests from the peer**: The stack only
+  initiates L2CAP connections; it cannot accept inbound connection requests
+  from the remote device.
 - **No SDP client**: The HID report descriptor is never fetched. Generic
   devices must be driven in Boot Protocol mode (`set_protocol_boot`), which
   limits input to the boot keyboard and boot mouse layouts.

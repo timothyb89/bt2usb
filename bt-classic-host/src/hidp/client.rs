@@ -97,21 +97,6 @@ impl HidClient {
         Ok(())
     }
 
-    /// Bind to HID channels the *remote* opened (inbound reconnection).
-    ///
-    /// When a bonded device reconnects on its own it opens the control and
-    /// interrupt channels itself; the L2CAP layer must have been told to
-    /// `accept_psm` both HID PSMs. Call this before `is_ready` until both
-    /// indices are known. A no-op for channels already bound.
-    pub fn adopt_channels<const CH: usize>(&mut self, l2cap: &L2capState<CH>) {
-        if self.control_channel.is_none() {
-            self.control_channel = l2cap.channel_index_by_psm(PSM_HID_CONTROL);
-        }
-        if self.interrupt_channel.is_none() {
-            self.interrupt_channel = l2cap.channel_index_by_psm(PSM_HID_INTERRUPT);
-        }
-    }
-
     /// Check if both HID channels are open.
     pub fn is_ready<const CH: usize>(&self, l2cap: &L2capState<CH>) -> bool {
         let ctrl_open = self

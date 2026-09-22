@@ -37,13 +37,7 @@ pub struct L2capState<const CHANNELS: usize> {
     handle: ConnHandle,
     /// Our desired MTU.
     our_mtu: u16,
-    /// PSMs we accept inbound Connection Requests for (see `accept_psm`).
-    accepted_psms: [u16; MAX_ACCEPTED_PSMS],
-    accepted_count: usize,
 }
-
-/// Maximum number of PSMs that can be registered with `accept_psm`.
-const MAX_ACCEPTED_PSMS: usize = 4;
 
 impl<const CHANNELS: usize> L2capState<CHANNELS> {
     /// Create a new L2CAP state for an ACL connection.
@@ -53,34 +47,7 @@ impl<const CHANNELS: usize> L2capState<CHANNELS> {
             reassembly: ReassemblyBuffer::new(),
             handle,
             our_mtu: DEFAULT_MTU,
-            accepted_psms: [0; MAX_ACCEPTED_PSMS],
-            accepted_count: 0,
         }
-    }
-
-    /// Accept inbound Connection Requests for a PSM.
-    ///
-    /// By default every request from the remote is refused. HID devices that
-    /// reconnect on their own (`HIDReconnectInitiate`) open the control and
-    /// interrupt channels themselves, so a host that accepted their ACL link
-    /// must accept those PSMs.
-    pub fn accept_psm(&mut self, psm: u16) {
-        if self.accepted_psms[..self.accepted_count].contains(&psm) {
-            return;
-        }
-        if self.accepted_count < MAX_ACCEPTED_PSMS {
-            self.accepted_psms[self.accepted_count] = psm;
-            self.accepted_count += 1;
-        }
-    }
-
-    fn is_psm_accepted(&self, psm: u16) -> bool {
-        self.accepted_psms[..self.accepted_count].contains(&psm)
-    }
-
-    /// Index of the channel bound to `psm`, whether we or the remote opened it.
-    pub fn channel_index_by_psm(&self, psm: u16) -> Option<usize> {
-        self.channels.index_by_psm(psm)
     }
 
     /// Open an L2CAP channel to the given PSM.
@@ -169,13 +136,6 @@ impl<const CHANNELS: usize> L2capState<CHANNELS> {
             };
 
             match code {
-                signal::code::CONNECTION_REQUEST => {
-                    if let Some((psm, scid)) = signal::parse_connection_request(payload) {
-                        self.handle_connection_request(controller, id, psm, scid)
-                            .await?;
-                    }
-                }
-
                 signal::code::CONNECTION_RESPONSE => {
                     if let Some((dcid, scid, result, _status)) =
                         signal::parse_connection_response(payload)
@@ -236,68 +196,6 @@ impl<const CHANNELS: usize> L2capState<CHANNELS> {
             offset += cmd_len;
         }
         Ok(())
-    }
-
-    /// Handle a Connection Request from the remote (it wants to open a channel).
-    async fn handle_connection_request<C: Controller>(
-        &mut self,
-        controller: &C,
-        signal_id: u8,
-        psm: u16,
-        remote_cid: u16,
-    ) -> Result<(), Error<C::Error>> {
-        if !self.is_psm_accepted(psm) {
-            #[cfg(feature = "defmt")]
-            defmt::info!("[l2cap] Refusing inbound ConnReq for PSM=0x{:04x}", psm);
-            let resp = signal::build_connection_response(
-                signal_id,
-                0,
-                remote_cid,
-                signal::conn_result::REFUSED_PSM,
-                0,
-            );
-            return self.send_signaling(controller, &resp).await;
-        }
-
-        // A stale channel on the same PSM (e.g. the remote re-opening after a
-        // half-torn-down session) is replaced by the new one.
-        if let Some((_idx, ch)) = self.channels.find_by_psm(psm) {
-            ch.close();
-        }
-
-        let Some((_idx, local_cid)) = self.channels.allocate_inbound(psm, remote_cid) else {
-            let resp = signal::build_connection_response(
-                signal_id,
-                0,
-                remote_cid,
-                signal::conn_result::REFUSED_RESOURCES,
-                0,
-            );
-            return self.send_signaling(controller, &resp).await;
-        };
-
-        let resp = signal::build_connection_response(
-            signal_id,
-            local_cid,
-            remote_cid,
-            signal::conn_result::SUCCESS,
-            0,
-        );
-        self.send_signaling(controller, &resp).await?;
-
-        #[cfg(feature = "defmt")]
-        defmt::info!(
-            "[l2cap] Accepted inbound ConnReq PSM=0x{:04x} SCID=0x{:04x} DCID=0x{:04x}",
-            psm,
-            local_cid,
-            remote_cid
-        );
-
-        // Both sides configure: send our Configuration Request now, the
-        // remote's arrives via handle_configuration_request.
-        let sig_id = self.channels.next_signal_id();
-        let cmd = signal::build_configuration_request(sig_id, remote_cid, self.our_mtu);
-        self.send_signaling(controller, &cmd).await
     }
 
     /// Handle Connection Response from remote.
