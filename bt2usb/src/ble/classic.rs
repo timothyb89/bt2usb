@@ -30,6 +30,15 @@ use embassy_time::{Duration, Instant, Ticker, Timer};
 
 use crate::classic_hid::{cod_has_keyboard, cod_is_peripheral, parse_boot_report, BootReport};
 
+/// Bound on each HCI command issued during Classic init.
+///
+/// The BLE connection manager waits on `CLASSIC_INIT_DONE` before it touches
+/// the controller, so a command the controller never answers used to stall
+/// the whole device: init never finished, the gate never opened, the
+/// manager's watchdog slot went stale and the chip reset — in a loop. Init is
+/// best-effort now; a step that times out is logged and skipped.
+const INIT_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// One-shot gate fired by `classic_bt_task` after it has (re)issued the
 /// merged `SetEventMask`. The BLE connection manager awaits this signal
 /// exactly once before it runs any scan or connect, so the mask update can
@@ -301,10 +310,7 @@ where
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::AcceptConnectionRequest>
         + bt_hci::controller::ControllerCmdSync<bt_hci::cmd::link_control::RejectConnectionRequest>
         + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::WriteScanEnable>
-        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::ExitSniffMode>
-        + bt_hci::controller::ControllerCmdSync<
-            bt_classic_host::link_policy::WriteDefaultLinkPolicySettings,
-        >,
+        + bt_hci::controller::ControllerCmdSync<bt_classic_host::link_policy::ExitSniffMode>,
 {
     info!("[classic] Classic BT task started");
 
@@ -355,12 +361,18 @@ where
             // Needed if we ever want to issue RemoteNameRequest as a fallback.
             .enable_remote_name_request_complete(true);
 
-        match controller.exec(&SetEventMask::new(mask)).await {
-            Ok(_) => info!("[classic] Event mask updated with Classic events"),
-            Err(e) => warn!(
+        match embassy_time::with_timeout(
+            INIT_CMD_TIMEOUT,
+            controller.exec(&SetEventMask::new(mask)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => info!("[classic] Event mask updated with Classic events"),
+            Ok(Err(e)) => warn!(
                 "[classic] Failed to set event mask: {:?}",
                 defmt::Debug2Format(&e)
             ),
+            Err(_) => warn!("[classic] SetEventMask timed out"),
         }
     }
 
@@ -370,12 +382,18 @@ where
     // missing piece in the previous "modes 1 and 2 return zero results" attempt.
     {
         use bt_classic_host::link_policy::WriteSimplePairingMode;
-        match controller.exec(&WriteSimplePairingMode::new(1)).await {
-            Ok(_) => info!("[classic] Simple Pairing Mode enabled"),
-            Err(e) => warn!(
+        match embassy_time::with_timeout(
+            INIT_CMD_TIMEOUT,
+            controller.exec(&WriteSimplePairingMode::new(1)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => info!("[classic] Simple Pairing Mode enabled"),
+            Ok(Err(e)) => warn!(
                 "[classic] WriteSimplePairingMode failed: {:?}",
                 defmt::Debug2Format(&e)
             ),
+            Err(_) => warn!("[classic] WriteSimplePairingMode timed out"),
         }
     }
 
@@ -386,12 +404,18 @@ where
     // these events scan results will include both RSSI and the device name.
     {
         use bt_classic_host::link_policy::WriteInquiryMode;
-        match controller.exec(&WriteInquiryMode::new(2)).await {
-            Ok(_) => info!("[classic] Inquiry mode set to 2 (EIR)"),
-            Err(e) => warn!(
+        match embassy_time::with_timeout(
+            INIT_CMD_TIMEOUT,
+            controller.exec(&WriteInquiryMode::new(2)),
+        )
+        .await
+        {
+            Ok(Ok(_)) => info!("[classic] Inquiry mode set to 2 (EIR)"),
+            Ok(Err(e)) => warn!(
                 "[classic] WriteInquiryMode(2) failed: {:?}",
                 defmt::Debug2Format(&e)
             ),
+            Err(_) => warn!("[classic] WriteInquiryMode timed out"),
         }
     }
 
@@ -403,38 +427,18 @@ where
     // bridge does not need to be discoverable.
     {
         use bt_classic_host::link_policy::{WriteScanEnable, SCAN_ENABLE_PAGE};
-        match controller
-            .exec(&WriteScanEnable::new(SCAN_ENABLE_PAGE))
-            .await
+        match embassy_time::with_timeout(
+            INIT_CMD_TIMEOUT,
+            controller.exec(&WriteScanEnable::new(SCAN_ENABLE_PAGE)),
+        )
+        .await
         {
-            Ok(_) => info!("[classic] Page scan enabled (connectable)"),
-            Err(e) => warn!(
+            Ok(Ok(_)) => info!("[classic] Page scan enabled (connectable)"),
+            Ok(Err(e)) => warn!(
                 "[classic] WriteScanEnable failed: {:?}",
                 defmt::Debug2Format(&e)
             ),
-        }
-    }
-
-    // --- Default link policy: allow role switch and sniff on new links ---
-    // Inbound links are accepted with Role::Central so we become master, as
-    // HID hosts do; the controller only performs that switch if the policy
-    // allows it. Sniff must be allowed so devices can save power when idle.
-    {
-        use bt_classic_host::link_policy::{
-            WriteDefaultLinkPolicySettings, LINK_POLICY_ENABLE_ROLE_SWITCH,
-            LINK_POLICY_ENABLE_SNIFF,
-        };
-        match controller
-            .exec(&WriteDefaultLinkPolicySettings::new(
-                LINK_POLICY_ENABLE_ROLE_SWITCH | LINK_POLICY_ENABLE_SNIFF,
-            ))
-            .await
-        {
-            Ok(_) => info!("[classic] Default link policy: role switch + sniff"),
-            Err(e) => warn!(
-                "[classic] WriteDefaultLinkPolicySettings failed: {:?}",
-                defmt::Debug2Format(&e)
-            ),
+            Err(_) => warn!("[classic] WriteScanEnable timed out"),
         }
     }
 

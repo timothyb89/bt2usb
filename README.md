@@ -234,10 +234,10 @@ the keyboard pages the bridge, which accepts connections from bonded devices.
 The bridge does not page keyboards itself, so there is nothing to click.
 
 Latency: an idle keyboard sits in Bluetooth sniff mode and can only deliver a
-key at its next sniff anchor point. Like a PC host, the bridge takes the
-master role and leaves sniff mode as soon as input arrives, so the first key
-after a pause may be a little late but the rest of the burst is not. The
-keyboard goes back to sniff on its own idle timer.
+key at its next sniff anchor point. The bridge asks the link to leave sniff
+mode as soon as input arrives, so the first key after a pause may be a little
+late but the rest of the burst is not. The keyboard goes back to sniff on its
+own idle timer.
 
 Only one Classic device can be connected at a time, so a keyboard and a Magic
 Trackpad 2 can't be used together yet. Boot protocol carries the standard
