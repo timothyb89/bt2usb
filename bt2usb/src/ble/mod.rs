@@ -384,20 +384,8 @@ async fn connection_manager_loop<
     // waiting so the gate itself doesn't look like a stall.
     {
         crate::watchdog::pet(crate::watchdog::SLOT_BLE_MANAGER);
-        // Bounded. The gate only exists to order one SetEventMask against
-        // Create Connection, so carrying on after a few seconds is far better
-        // than stalling here: an unbounded wait let a wedged Classic task
-        // starve this loop's watchdog slot until the chip reset, over and
-        // over, taking BLE and the RPC interface down with it.
-        match embassy_time::with_timeout(
-            embassy_time::Duration::from_secs(5),
-            classic::CLASSIC_INIT_DONE.wait(),
-        )
-        .await
-        {
-            Ok(()) => info!("[manager] Classic init gate released"),
-            Err(_) => warn!("[manager] Classic init gate timed out, continuing without it"),
-        }
+        classic::CLASSIC_INIT_DONE.wait().await;
+        info!("[manager] Classic init gate released");
     }
 
     loop {
@@ -587,19 +575,12 @@ async fn connection_manager_loop<
                         *loaded_bonds = new_bonds;
                     }
                 }
-                // Also notify the connected slot so the change applies live
+                // Also notify the BLE slot if connected (Classic doesn't use slot commands)
                 if transport_type == crate::ble_state::TransportType::Ble {
                     if let Some(slot) = slots::find_slot_by_address(&address) {
                         let _ = SLOT_CMD_CHANNELS[slot]
                             .try_send(SlotCommand::UpdateProfile(profile_id));
                     }
-                } else {
-                    let _ = CLASSIC_CMD_CHANNEL.try_send(
-                        crate::ble_state::ClassicCommand::UpdateProfile {
-                            address,
-                            profile_id,
-                        },
-                    );
                 }
             }
 

@@ -75,18 +75,6 @@ impl L2capChannel {
         self.remote_configured = false;
     }
 
-    /// Accept a channel the remote asked to open: both CIDs are known up
-    /// front, so the channel goes straight to the Config state.
-    pub fn start_accept(&mut self, local_cid: u16, remote_cid: u16, psm: u16) {
-        self.state = ChannelState::Config;
-        self.local_cid = local_cid;
-        self.remote_cid = remote_cid;
-        self.psm = psm;
-        self.pending_signal_id = 0;
-        self.local_configured = false;
-        self.remote_configured = false;
-    }
-
     /// Handle Connection Response (success).
     pub fn on_connect_response(&mut self, remote_cid: u16) {
         self.remote_cid = remote_cid;
@@ -173,31 +161,6 @@ impl<const N: usize> ChannelManager<N> {
             }
         }
         None
-    }
-
-    /// Allocate a channel for a Connection Request from the remote.
-    ///
-    /// Returns the channel index and our local CID, or None if full.
-    pub fn allocate_inbound(&mut self, psm: u16, remote_cid: u16) -> Option<(usize, u16)> {
-        let cid = self.next_cid;
-        for (idx, ch) in self.channels.iter_mut().enumerate() {
-            if ch.state == ChannelState::Closed {
-                self.next_cid = cid.wrapping_add(1);
-                if self.next_cid < Self::FIRST_DYNAMIC_CID {
-                    self.next_cid = Self::FIRST_DYNAMIC_CID;
-                }
-                ch.start_accept(cid, remote_cid, psm);
-                return Some((idx, cid));
-            }
-        }
-        None
-    }
-
-    /// Find the index of the (non-closed) channel bound to a PSM.
-    pub fn index_by_psm(&self, psm: u16) -> Option<usize> {
-        self.channels
-            .iter()
-            .position(|ch| ch.psm == psm && ch.state != ChannelState::Closed)
     }
 
     /// Get the next signaling identifier (wraps 1-255, never 0).

@@ -653,12 +653,10 @@ pub fn start_core1_usb(usb: Peri<'static, USB>, detected_os: DetectedOs) -> ! {
     config.device_sub_class = 0;
     config.device_protocol = 0;
 
-    // Boot Keyboard. The request handler captures LED output reports
-    // (Caps/Num/Scroll Lock) so they can be forwarded to a BT keyboard.
-    static KB_HANDLER: StaticCell<crate::usb_hid::KeyboardRequestHandler> = StaticCell::new();
+    // Boot Keyboard
     let kb_config = embassy_usb::class::hid::Config {
         report_descriptor: KeyboardReport::desc(),
-        request_handler: Some(KB_HANDLER.init(crate::usb_hid::KeyboardRequestHandler)),
+        request_handler: None,
         poll_ms: 1,
         max_packet_size: 64,
     };

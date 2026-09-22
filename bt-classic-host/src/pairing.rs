@@ -14,47 +14,16 @@
 //!   2. LinkKeyRequest → we reply with stored key
 //!   3. AuthenticationComplete → success (no SSP needed)
 //!
-//! By default we use NoInputNoOutput IO capability since the Pico has no
-//! display or keyboard. This results in "Just Works" pairing (no numeric
-//! comparison or passkey).
-//!
-//! The application can instead present the host as `DisplayOnly` (see
-//! `ClassicRunner::set_io_capability`). Against a `KeyboardOnly` peer — a
-//! Bluetooth keyboard — that selects the Passkey Entry model: the controller
-//! generates a 6-digit passkey which we hand to the application through a
-//! `PairingPrompt` so it can be shown to the user, who types it on the
-//! keyboard. Against any other peer, `DisplayOnly` still yields Just Works.
-//!
-//! Legacy (pre-SSP) peers get a fixed PIN (`LEGACY_PIN`); keyboards that
-//! pair this way need the user to type that PIN followed by Enter.
+//! We use NoInputNoOutput IO capability since the Pico has no display or keyboard.
+//! This results in "Just Works" pairing (no numeric comparison or passkey).
 
 use bt_hci::param::{BdAddr, IoCapability};
 
-/// Default IO capability for SSP pairing.
+/// Our IO capability for SSP pairing.
 ///
 /// NoInputNoOutput results in "Just Works" association model.
 /// This is appropriate for a headless bridge device.
 pub const OUR_IO_CAPABILITY: IoCapability = IoCapability::NoInputNoOutput;
-
-/// PIN used to answer legacy `PinCodeRequest`s.
-pub const LEGACY_PIN: &str = "0000";
-
-/// A pairing step that needs the user's involvement on the peer device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum PairingPrompt {
-    /// SSP Passkey Entry: show this 6-digit passkey; the user types it on the
-    /// peer (e.g. a keyboard) and presses Enter.
-    PasskeyDisplay(u32),
-    /// Legacy PIN pairing: we replied with this PIN; a keyboard peer must have
-    /// the same PIN typed on it, followed by Enter.
-    LegacyPin(&'static str),
-}
-
-/// Callback invoked when pairing needs the user's help. Plain `fn` so the
-/// runner stays free of extra generics; the application typically forwards
-/// the prompt to its UI.
-pub type PairingPromptHandler = fn(&BdAddr, PairingPrompt);
 
 /// OOB (Out of Band) data presence flag.
 /// We don't support OOB pairing.

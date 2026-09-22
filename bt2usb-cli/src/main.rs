@@ -46,7 +46,7 @@ enum Command {
         #[arg(short, long, default_value = "30")]
         timeout: u64,
 
-        /// Device profile to set on connect: 0=generic, 1=MxMaster3S, 2=FullScrollDial(8-bit), 3=FullScrollDial(16-bit), 4=MagicTrackpad, 5=Keyboard (Classic default is picked from the device class)
+        /// Device profile to set on connect: 0=generic, 1=MxMaster3S, 2=FullScrollDial(8-bit), 3=FullScrollDial(16-bit)
         #[arg(short, long)]
         profile: Option<u8>,
 
@@ -64,7 +64,7 @@ enum Command {
         #[arg(short = 'k', long, default_value = "1")]
         addr_kind: u8,
 
-        /// Device profile: 0=generic, 1=MxMaster3S, 2=FullScrollDial(8-bit), 3=FullScrollDial(16-bit, default), 4=MagicTrackpad, 5=Keyboard
+        /// Device profile: 0=generic, 1=MxMaster3S, 2=FullScrollDial(8-bit), 3=FullScrollDial(16-bit, default)
         #[arg(short, long)]
         profile: Option<u8>,
 
@@ -103,7 +103,7 @@ enum Command {
         /// Device address (AA:BB:CC:DD:EE:FF)
         address: String,
 
-        /// Profile ID: 0=generic, 1=MxMaster3S, 2=FullScrollDial(8-bit), 3=FullScrollDial(16-bit, default), 4=MagicTrackpad, 5=Keyboard (Classic boot protocol)
+        /// Profile ID: 0=generic, 1=MxMaster3S, 2=FullScrollDial(8-bit), 3=FullScrollDial(16-bit, default), 4=MagicTrackpad
         profile_id: u8,
 
         /// Classic BT bond (default: BLE)
@@ -211,8 +211,7 @@ enum Command {
     /// Force a specific OS identity (skip probe on soft reset)
     #[command(name = "set-os")]
     SetOs {
-        /// Identity to force: auto, windows, linux, macos, or standard
-        /// (standard = the plain bridge device, no Magic Trackpad emulation)
+        /// OS to force: auto, windows, linux, macos
         os: String,
     },
 

@@ -192,46 +192,6 @@
       font-weight: 600;
     }
 
-    .transport-tag {
-      background: var(--blue);
-      color: #000;
-      padding: 0.1rem 0.4rem;
-      border-radius: 3px;
-      font-size: 0.75rem;
-      font-weight: 600;
-      margin-left: 0.3rem;
-    }
-
-    .transport-tag.transport-ble {
-      background: var(--surface2);
-      color: var(--text2);
-    }
-
-    /* Pairing prompt banner (passkey / PIN to type on the keyboard) */
-    #pairingBanner {
-      display: none;
-      background: var(--yellow);
-      color: #000;
-      border-radius: 8px;
-      padding: 1rem;
-      margin-bottom: 1rem;
-      font-size: 1.05rem;
-    }
-
-    #pairingBanner .passkey {
-      font-family: 'Cascadia Code', 'Fira Code', monospace;
-      font-size: 1.8rem;
-      font-weight: 700;
-      letter-spacing: 0.15em;
-      display: block;
-      margin: 0.4rem 0;
-    }
-
-    #pairingBanner .hint {
-      font-size: 0.85rem;
-      opacity: 0.8;
-    }
-
     /* Log viewer */
     #logOutput {
       background: #0d0d1a;
@@ -300,11 +260,6 @@
     </div>
 
     <div id="app" style="display:none">
-      <div id="pairingBanner" role="alert">
-        <div id="pairingBannerTitle">Type this passkey on the keyboard, then press Enter:</div>
-        <span class="passkey" id="pairingBannerCode"></span>
-        <div class="hint" id="pairingBannerHint"></div>
-      </div>
       <!-- Status Panel -->
       <div class="panel">
         <h2>Device Status</h2>
@@ -326,7 +281,6 @@
             <option value="1">OS: Windows</option>
             <option value="2">OS: Linux</option>
             <option value="3">OS: macOS</option>
-            <option value="4">OS: Standard (no trackpad)</option>
           </select>
         </div>
       </div>
@@ -384,18 +338,12 @@
 
       <!-- Scan Panel -->
       <div class="panel">
-        <h2>Scan</h2>
+        <h2>BLE Scan</h2>
         <div class="panel-row">
-          <button class="btn btn-primary" id="btnScan" onclick="startScan(TRANSPORT_BLE)">Scan BLE</button>
-          <button class="btn btn-primary" id="btnScanClassic" onclick="startScan(TRANSPORT_CLASSIC)">Scan Classic</button>
+          <button class="btn btn-primary" id="btnScan" onclick="startScan()">Start Scan</button>
           <button class="btn" id="btnStopScan" onclick="stopScan()" disabled>Stop</button>
           <span id="scanStatus" style="font-size:0.85rem;color:var(--text2)"></span>
         </div>
-        <p style="font-size:0.8rem;color:var(--text2);margin:0.4rem 0 0">
-          Keyboards and the Magic Trackpad 2 are Classic Bluetooth. Put the device in pairing mode
-          before scanning. Pairing normally needs no PIN; if a passkey is required it will be
-          shown at the top of the page.
-        </p>
         <table id="scanTable" style="margin-top:0.5rem">
           <thead>
             <tr>
@@ -572,43 +520,11 @@
     const CMD_SET_ACTIVE_DEVICE = 13, CMD_CLEAR_ACTIVE_DEVICE = 14;
     const CMD_UPDATE_BOND_PROFILE = 15, CMD_AUTO_CONNECT = 16, CMD_RESTART = 17, CMD_FORCE_REPROBE = 18, CMD_SET_FORCED_OS = 19;
     const CMD_GET_CONFIG = 8, CMD_SET_CONFIG = 9, CMD_SET_AUTO_CONNECT = 22, CMD_FACTORY_RESET = 24;
-    const CMD_CLASSIC_SCAN = 25, CMD_CLASSIC_SCAN_STOP = 26;
-    const TRANSPORT_BLE = 0, TRANSPORT_CLASSIC = 1;
     const RESP_OK = 0, RESP_ERROR = 1, RESP_STATUS = 2, RESP_BONDS = 3, RESP_CONFIG = 4, RESP_VERSION = 5, RESP_ACTIVE_DEVICE = 6;
     const EVT_SCAN_RESULT = 0, EVT_CONNECTION_STATE = 1, EVT_PAIRING_STATUS = 2, EVT_LOG = 3, EVT_BOND_STORED = 4, EVT_BATTERY_LEVEL = 5;
-    const EVT_PAIRING_PROMPT = 7;
     const STATE_NAMES = ['Disconnected', 'Scanning', 'Connecting', 'Connected', 'Pairing', 'Ready'];
     const LOG_LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR'];
-    const PROFILE_NAMES = ['Generic', 'MX Master 3S', 'Full Scroll Dial (8-bit)', 'Full Scroll Dial', 'Magic Trackpad 2', 'Keyboard'];
-    // Profile IDs that only make sense for one transport (used to hide options).
-    const PROFILE_OPTIONS = [
-      { id: 0, label: 'Generic', ble: true, classic: true },
-      { id: 1, label: 'MX Master 3S', ble: true, classic: false },
-      { id: 2, label: 'Full Scroll Dial (8-bit)', ble: true, classic: false },
-      { id: 3, label: 'Full Scroll Dial', ble: true, classic: false },
-      { id: 4, label: 'Magic Trackpad 2', ble: false, classic: true },
-      { id: 5, label: 'Keyboard', ble: false, classic: true },
-    ];
-    const PROFILE_SELECT_STYLE = 'font-size:0.8rem;background:var(--surface2);color:var(--text);border:1px solid rgba(255,255,255,0.1);border-radius:3px;padding:0.2rem;';
-    function profileName(id) { return PROFILE_NAMES[id] || `Profile ${id}`; }
-    function profileOptionsHtml(transportType, selectedId) {
-      const classic = transportType === TRANSPORT_CLASSIC;
-      return PROFILE_OPTIONS
-        .filter(o => classic ? o.classic : o.ble)
-        .map(o => `<option value="${o.id}" ${selectedId === o.id ? 'selected' : ''}>${o.label}</option>`)
-        .join('');
-    }
-    function transportTag(transportType) {
-      return transportType === TRANSPORT_CLASSIC
-        ? '<span class="transport-tag">Classic</span>'
-        : '<span class="transport-tag transport-ble">BLE</span>';
-    }
-    function addrToBytes(addrStr) {
-      const parts = addrStr.split(':').map(s => parseInt(s, 16));
-      const addrBytes = new Uint8Array(6);
-      for (let i = 0; i < 6; i++) addrBytes[i] = parts[5 - i];
-      return addrBytes;
-    }
+    const PROFILE_NAMES = ['Generic', 'MX Master 3S', 'Full Scroll Dial (8-bit)', 'Full Scroll Dial'];
 
     // ============ WebHID Transport ============
     let device = null;
@@ -705,19 +621,13 @@
 
       switch (evtId) {
         case EVT_SCAN_RESULT: {
-          const [, addrBytes, addrKind, name, rssi, isHid, transportType] = body;
-          addScanResult(addrBytes, addrKind, name, rssi, isHid, transportType || TRANSPORT_BLE);
-          break;
-        }
-        case EVT_PAIRING_PROMPT: {
-          const [, addrBytes, passkey, legacyPin] = body;
-          showPairingPrompt(formatAddr(addrBytes), passkey, !!legacyPin);
+          const [, addrBytes, addrKind, name, rssi, isHid] = body;
+          addScanResult(addrBytes, addrKind, name, rssi, isHid);
           break;
         }
         case EVT_CONNECTION_STATE: {
           const [, state] = body;
           updateBleState(state);
-          if (state === 3 || state === 5 || state === 0) hidePairingPrompt();
           // Refresh status and bonds to update connected device list
           refreshStatus().then(() => refreshBonds());
           break;
@@ -726,7 +636,6 @@
           const [, status] = body;
           const labels = ['Started', 'Keys Exchanged', 'Complete', 'Failed'];
           appendLog(status >= 3 ? 3 : 1, `Pairing: ${labels[status] || '?'}`);
-          if (status >= 2) hidePairingPrompt();
           break;
         }
         case EVT_LOG: {
@@ -736,8 +645,7 @@
         }
         case EVT_BOND_STORED: {
           const [, addrBytes, profileId] = body;
-          appendLog(1, `Bond stored: ${formatAddr(addrBytes)} (profile ${profileName(profileId)})`);
-          hidePairingPrompt();
+          appendLog(1, `Bond stored: ${formatAddr(addrBytes)} (profile ${PROFILE_NAMES[profileId]})`);
 
           // If we have a pending profile update, send it now
           if (window.pendingProfileUpdate) {
@@ -745,8 +653,8 @@
             if (arraysEqual(pending.address, Array.from(addrBytes))) {
               setTimeout(async () => {
                 try {
-                  await sendRequest(CBOR.encode([CMD_UPDATE_BOND_PROFILE, new Uint8Array(pending.address), pending.profileId, pending.transportType]));
-                  appendLog(1, `Profile updated to ${profileName(pending.profileId)}`);
+                  await sendRequest(CBOR.encode([CMD_UPDATE_BOND_PROFILE, new Uint8Array(pending.address), pending.profileId]));
+                  appendLog(1, `Profile updated to ${PROFILE_NAMES[pending.profileId]}`);
                   window.pendingProfileUpdate = null;
                   refreshBonds();
                 } catch (e) {
@@ -783,39 +691,16 @@
       }
     }
 
-    // The bridge's control interface. On a Mac the bridge takes on the Magic
-    // Trackpad identity so macOS will grant it high-resolution scrolling, and
-    // the emulated trackpad carries its own vendor collection on this very
-    // usage page — under usage 0x0C. Matching the page alone therefore offers
-    // the trackpad collection as well, under the same "Magic Trackpad" name,
-    // and talking to it fails every write. The usage below is what separates
-    // the two; the CLI has always matched on it.
-    const RPC_USAGE_PAGE = 0xFF00;
-    const RPC_USAGE = 0x0001;
-
-    function isRpcCollection(c) {
-      return c.usagePage === RPC_USAGE_PAGE && c.usage === RPC_USAGE;
-    }
-
     async function connect() {
       try {
         const devices = await navigator.hid.requestDevice({
           filters: [
-            { vendorId: 0x05AC, productId: 0x0265, usagePage: RPC_USAGE_PAGE, usage: RPC_USAGE },
-            { vendorId: 0x1209, productId: 0x0001, usagePage: RPC_USAGE_PAGE, usage: RPC_USAGE }
+            { vendorId: 0x05AC, productId: 0x0265, usagePage: 0xFF00 },
+            { vendorId: 0x1209, productId: 0x0001, usagePage: 0xFF00 }
           ]
         });
         if (!devices.length) return;
-        // Chrome can still hand back a device whose first collection is not
-        // the one we asked for, so choose explicitly rather than taking [0].
-        device = devices.find(d => d.collections.some(isRpcCollection));
-        if (!device) {
-          appendLog(3, 'That device has no bt2usb control interface — pick the bridge, not a trackpad');
-          return;
-        }
-        if (device.vendorId === 0x05AC) {
-          appendLog(1, 'Bridge is in macOS mode, so it identifies itself as "Magic Trackpad"');
-        }
+        device = devices[0];
         await device.open();
 
         // Listen for incoming HID reports (event-driven, not stream-based)
@@ -887,7 +772,7 @@
           // Connected count
           const connEl = document.getElementById('connectedCount');
           if (connectedCount > 0) {
-            connEl.textContent = `${connectedCount}/4`;
+            connEl.textContent = `${connectedCount}/3`;
             connEl.style.color = 'var(--green)';
           } else {
             connEl.textContent = 'None';
@@ -920,70 +805,35 @@
       el.style.color = state === 5 ? 'var(--green)' : state === 0 ? 'var(--red)' : 'var(--yellow)';
     }
 
-    // ============ Pairing prompt (passkey / PIN) ============
-    let pairingPromptTimer = null;
-    function showPairingPrompt(addrStr, passkey, legacyPin) {
-      const banner = document.getElementById('pairingBanner');
-      const code = legacyPin
-        ? String(passkey).padStart(4, '0')
-        : String(passkey).padStart(6, '0');
-      document.getElementById('pairingBannerTitle').textContent = legacyPin
-        ? 'This keyboard uses legacy PIN pairing. Type this PIN on the keyboard, then press Enter:'
-        : 'Type this passkey on the keyboard, then press Enter:';
-      document.getElementById('pairingBannerCode').textContent = code;
-      document.getElementById('pairingBannerHint').textContent =
-        `Pairing with ${addrStr}. The code expires in about 30 seconds.`;
-      banner.style.display = 'block';
-      appendLog(2, `Pairing ${addrStr}: type ${code} on the keyboard, then Enter`);
-      if (pairingPromptTimer) clearTimeout(pairingPromptTimer);
-      pairingPromptTimer = setTimeout(hidePairingPrompt, 60000);
-    }
-
-    function hidePairingPrompt() {
-      document.getElementById('pairingBanner').style.display = 'none';
-      if (pairingPromptTimer) { clearTimeout(pairingPromptTimer); pairingPromptTimer = null; }
-    }
-
-    // ============ Scanning ============
     let scanning = false;
-    let scanTransport = TRANSPORT_BLE;
-    async function startScan(transportType) {
-      scanTransport = transportType === undefined ? TRANSPORT_BLE : transportType;
-      const classic = scanTransport === TRANSPORT_CLASSIC;
+    async function startScan() {
       document.getElementById('scanBody').innerHTML = '';
       scanning = true;
       document.getElementById('btnScan').disabled = true;
-      document.getElementById('btnScanClassic').disabled = true;
       document.getElementById('btnStopScan').disabled = false;
-      document.getElementById('scanStatus').textContent = classic
-        ? 'Scanning Classic Bluetooth (about 30s)...'
-        : 'Scanning BLE...';
+      document.getElementById('scanStatus').textContent = 'Scanning...';
       try {
-        await sendSimpleRequest(classic ? CMD_CLASSIC_SCAN : CMD_START_SCAN);
+        await sendSimpleRequest(CMD_START_SCAN);
       } catch (e) {
         appendLog(3, 'Scan failed: ' + e.message);
         scanning = false;
         document.getElementById('btnScan').disabled = false;
-        document.getElementById('btnScanClassic').disabled = false;
         document.getElementById('btnStopScan').disabled = true;
         document.getElementById('scanStatus').textContent = '';
       }
     }
 
     async function stopScan() {
-      const classic = scanTransport === TRANSPORT_CLASSIC;
       scanning = false;
       document.getElementById('btnScan').disabled = false;
-      document.getElementById('btnScanClassic').disabled = false;
       document.getElementById('btnStopScan').disabled = true;
       document.getElementById('scanStatus').textContent = '';
-      try { await sendSimpleRequest(classic ? CMD_CLASSIC_SCAN_STOP : CMD_STOP_SCAN); } catch (e) { /* ignore */ }
+      try { await sendSimpleRequest(CMD_STOP_SCAN); } catch (e) { /* ignore */ }
     }
 
-    function addScanResult(addrBytes, addrKind, name, rssi, isHid, transportType) {
+    function addScanResult(addrBytes, addrKind, name, rssi, isHid) {
       const tbody = document.getElementById('scanBody');
       const addr = formatAddr(addrBytes);
-      const classic = transportType === TRANSPORT_CLASSIC;
 
       // Update existing row or create new
       let row = document.querySelector(`tr[data-addr="${addr}"]`);
@@ -1004,55 +854,46 @@
       cells[0].textContent = addr;
       cells[1].textContent = name || '(unknown)';
       cells[2].textContent = rssi + ' dBm';
-      cells[3].innerHTML = (isHid ? '<span class="hid-tag">HID</span>' : '') + transportTag(transportType);
-      // Only (re)build the profile select once so the user's choice survives
-      // RSSI/name updates for the same device.
-      if (isHid && !document.getElementById(`profile-${addr}`)) {
-        // Classic devices: "Auto" lets the firmware pick from the Bluetooth
-        // device class (keyboard → Keyboard profile, otherwise Magic Trackpad 2).
-        const autoOption = classic ? '<option value="auto" selected>Auto (from device class)</option>' : '';
-        cells[4].innerHTML = `<select id="profile-${addr}" style="${PROFILE_SELECT_STYLE}">${autoOption}${profileOptionsHtml(transportType, classic ? -1 : 0)}</select>`;
-      } else if (!isHid) {
-        cells[4].innerHTML = '';
-      }
+      cells[3].innerHTML = isHid ? '<span class="hid-tag">HID</span>' : '';
+      cells[4].innerHTML = isHid
+        ? `<select id="profile-${addr}" style="font-size:0.8rem;background:var(--surface2);color:var(--text);border:1px solid rgba(255,255,255,0.1);border-radius:3px;padding:0.2rem;">
+         <option value="0">Generic</option>
+         <option value="1">MX Master 3S</option>
+         <option value="2">Full Scroll Dial (8-bit)</option>
+         <option value="3">Full Scroll Dial</option>
+       </select>`
+        : '';
       // Auto-select profile based on device name
       if (isHid && name) {
         const sel = document.getElementById(`profile-${addr}`);
-        if (sel && !sel.dataset.userSet) {
+        if (sel) {
           if (name === 'Full Scroll Dial') sel.value = '3';
           else if (name === 'MX Master 3S') sel.value = '1';
-          sel.onchange = () => { sel.dataset.userSet = '1'; };
         }
       }
       cells[5].innerHTML = isHid
-        ? `<button class="btn btn-sm btn-primary" onclick="connectDevice('${addr}',${addrKind},${transportType})">Connect</button>`
+        ? `<button class="btn btn-sm btn-primary" onclick="connectDevice('${addr}',${addrKind})">Connect</button>`
         : '';
     }
 
-    async function connectDevice(addrStr, addrKind, transportType) {
-      const addrBytes = addrToBytes(addrStr);
-      const classic = transportType === TRANSPORT_CLASSIC;
+    async function connectDevice(addrStr, addrKind) {
+      const parts = addrStr.split(':').map(s => parseInt(s, 16));
+      const addrBytes = new Uint8Array(6);
+      for (let i = 0; i < 6; i++) addrBytes[i] = parts[5 - i];
 
-      // Get selected profile ("auto" = let the firmware decide)
+      // Get selected profile
       const profileSelect = document.getElementById(`profile-${addrStr}`);
-      const rawProfile = profileSelect ? profileSelect.value : '0';
-      const profileId = rawProfile === 'auto' ? null : parseInt(rawProfile);
+      const profileId = profileSelect ? parseInt(profileSelect.value) : 0;
 
       await stopScan();
-      const label = profileId === null ? 'auto' : profileName(profileId);
-      appendLog(1, `Connecting to ${addrStr} [${classic ? 'Classic' : 'BLE'}] (profile: ${label})...`);
-      if (classic) {
-        appendLog(1, 'Keep the device in pairing mode. No PIN is needed unless a passkey banner appears.');
-      }
+      appendLog(1, `Connecting to ${addrStr} (profile: ${PROFILE_NAMES[profileId]})...`);
 
       try {
-        // Send connect command: [cmd, addr, addr_kind, ignore_bond, transport_type]
-        await sendRequest(CBOR.encode([CMD_CONNECT, addrBytes, addrKind, false, transportType]));
+        // Send connect command
+        await sendRequest(CBOR.encode([CMD_CONNECT, addrBytes, addrKind]));
 
         // Wait for pairing to complete, then set profile
-        window.pendingProfileUpdate = profileId === null
-          ? null
-          : { address: Array.from(addrBytes), profileId, transportType };
+        window.pendingProfileUpdate = { address: Array.from(addrBytes), profileId };
       } catch (e) {
         appendLog(3, 'Connect failed: ' + e.message);
       }
@@ -1084,8 +925,7 @@
             tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text2);padding:1rem">No bonded devices</td></tr>';
           } else {
             for (const bond of bonds) {
-              const [addrBytes, addrKind, profileId, name, autoConnect, transportRaw] = bond;
-              const transportType = transportRaw || TRANSPORT_BLE;
+              const [addrBytes, addrKind, profileId, name, autoConnect] = bond;
               const addr = formatAddr(addrBytes);
               const isConn = connectedAddrs.has(addr);
               const statusHtml = isConn
@@ -1093,17 +933,20 @@
                 : '<span style="color:var(--text2)">&mdash;</span>';
               const actionBtn = isConn
                 ? `<button class="btn btn-sm btn-danger" onclick="disconnectDevice('${addr}')">Disconnect</button>`
-                : `<button class="btn btn-sm btn-primary" onclick="connectToAddr('${addr}', ${addrKind}, ${transportType})">Connect</button>`;
+                : `<button class="btn btn-sm btn-primary" onclick="connectToAddr('${addr}', ${addrKind})">Connect</button>`;
               const row = document.createElement('tr');
               row.innerHTML = `
-            <td class="addr">${addr}${transportTag(transportType)}</td>
+            <td class="addr">${addr}</td>
             <td>${name || '(unknown)'}</td>
             <td>
-              <select onchange="updateBondProfile('${addr}', this.value, ${transportType})" style="${PROFILE_SELECT_STYLE}">
-                ${profileOptionsHtml(transportType, profileId)}
+              <select onchange="updateBondProfile('${addr}', this.value)" style="font-size:0.8rem;background:var(--surface2);color:var(--text);border:1px solid rgba(255,255,255,0.1);border-radius:3px;padding:0.2rem;">
+                <option value="0" ${profileId === 0 ? 'selected' : ''}>Generic</option>
+                <option value="1" ${profileId === 1 ? 'selected' : ''}>MX Master 3S</option>
+                <option value="2" ${profileId === 2 ? 'selected' : ''}>Full Scroll Dial (8-bit)</option>
+                <option value="3" ${profileId === 3 ? 'selected' : ''}>Full Scroll Dial</option>
               </select>
             </td>
-            <td><input type="checkbox" ${autoConnect ? 'checked' : ''} onchange="setAutoConnect('${addr}', ${addrKind}, this.checked, ${transportType})" title="Auto-connect on startup"></td>
+            <td><input type="checkbox" ${autoConnect ? 'checked' : ''} onchange="setAutoConnect('${addr}', ${addrKind}, this.checked)" title="Auto-connect on startup"></td>
             <td>${statusHtml}</td>
             <td>${actionBtn}</td>
           `;
@@ -1163,45 +1006,36 @@
 
     async function setForcedOs(val) {
       const osVal = parseInt(val);
-      const osNames = { 0: 'Auto', 1: 'Windows', 2: 'Linux', 3: 'macOS', 4: 'Standard bridge' };
+      const osNames = { 0: 'Auto', 1: 'Windows', 2: 'Linux', 3: 'macOS' };
       try {
         const cbor = encodeCbor([CMD_SET_FORCED_OS, osVal]);
         await sendRequest(cbor);
         appendLog(1, `Forced OS set to: ${osNames[osVal] || 'Unknown'}`);
-        // The USB identity is chosen during boot, so this only takes effect
-        // after a restart.
-        if (confirm(`Forced OS set to ${osNames[osVal]}.\n\nThe USB identity is chosen at boot. Restart now to apply?`)) {
-          try { await sendSimpleRequest(CMD_RESTART); } catch (e) { /* device re-enumerates, no reply */ }
-          appendLog(1, 'Restarting — reconnect once the device re-enumerates');
-        } else {
-          appendLog(2, 'Restart the device to apply the new OS setting');
-        }
       } catch (e) {
         appendLog(3, 'Set forced OS failed: ' + e.message);
       }
     }
 
-    async function updateBondProfile(addrStr, profileId, transportType) {
-      const addrBytes = addrToBytes(addrStr);
-      const transport = transportType === undefined ? TRANSPORT_BLE : transportType;
+    async function updateBondProfile(addrStr, profileId) {
+      const parts = addrStr.split(':').map(s => parseInt(s, 16));
+      const addrBytes = new Uint8Array(6);
+      for (let i = 0; i < 6; i++) addrBytes[i] = parts[5 - i];
 
       try {
-        await sendRequest(CBOR.encode([CMD_UPDATE_BOND_PROFILE, addrBytes, parseInt(profileId), transport]));
-        appendLog(1, `Profile updated to ${profileName(parseInt(profileId))} for ${addrStr}`);
-        if (transport === TRANSPORT_CLASSIC && connectedAddrs.has(addrStr)) {
-          appendLog(1, 'Connected Classic device will reconnect to apply the new profile');
-        }
+        await sendRequest(CBOR.encode([CMD_UPDATE_BOND_PROFILE, addrBytes, parseInt(profileId)]));
+        appendLog(1, `Profile updated to ${PROFILE_NAMES[profileId]} for ${addrStr}`);
       } catch (e) {
         appendLog(3, 'Profile update failed: ' + e.message);
       }
     }
 
-    async function setAutoConnect(addrStr, addrKind, enabled, transportType) {
-      const addrBytes = addrToBytes(addrStr);
-      const transport = transportType === undefined ? TRANSPORT_BLE : transportType;
+    async function setAutoConnect(addrStr, addrKind, enabled) {
+      const parts = addrStr.split(':').map(s => parseInt(s, 16));
+      const addrBytes = new Uint8Array(6);
+      for (let i = 0; i < 6; i++) addrBytes[i] = parts[5 - i];
 
       try {
-        await sendRequest(CBOR.encode([CMD_SET_AUTO_CONNECT, addrBytes, enabled, transport]));
+        await sendRequest(CBOR.encode([CMD_SET_AUTO_CONNECT, addrBytes, enabled]));
         appendLog(1, `Auto-connect ${enabled ? 'enabled' : 'disabled'} for ${addrStr}`);
       } catch (e) {
         appendLog(3, 'Set auto-connect failed: ' + e.message);
@@ -1221,13 +1055,14 @@
       }
     }
 
-    async function connectToAddr(addrStr, addrKind, transportType) {
-      const addrBytes = addrToBytes(addrStr);
-      const transport = transportType === undefined ? TRANSPORT_BLE : transportType;
+    async function connectToAddr(addrStr, addrKind) {
+      const parts = addrStr.split(':').map(s => parseInt(s, 16));
+      const addrBytes = new Uint8Array(6);
+      for (let i = 0; i < 6; i++) addrBytes[i] = parts[5 - i];
 
       try {
-        await sendRequest(CBOR.encode([CMD_CONNECT, addrBytes, addrKind, false, transport]));
-        appendLog(1, `Connecting to ${addrStr} [${transport === TRANSPORT_CLASSIC ? 'Classic' : 'BLE'}]...`);
+        await sendRequest(CBOR.encode([CMD_CONNECT, addrBytes, addrKind]));
+        appendLog(1, `Connecting to ${addrStr}...`);
       } catch (e) {
         appendLog(3, 'Connect failed: ' + e.message);
       }

@@ -247,12 +247,6 @@ fn encode_ble_event(
         BleEvent::BatteryLevel(level) => {
             protocol::encode_event_battery_level(cbor_buf, *level).unwrap_or(0)
         }
-        BleEvent::PairingPrompt {
-            address,
-            passkey,
-            legacy_pin,
-        } => protocol::encode_event_pairing_prompt(cbor_buf, address, *passkey, *legacy_pin)
-            .unwrap_or(0),
     }
 }
 

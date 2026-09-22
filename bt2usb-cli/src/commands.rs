@@ -92,30 +92,6 @@ pub fn print_event(event: &Event) {
                 format_address(address).bold()
             );
         }
-        Event::PairingPrompt {
-            passkey,
-            legacy_pin,
-            ..
-        } => {
-            let code = if *legacy_pin {
-                format!("{passkey:04}")
-            } else {
-                format!("{passkey:06}")
-            };
-            println!();
-            println!(
-                "  {} {}",
-                if *legacy_pin {
-                    "Type this PIN on the keyboard, then press Enter:"
-                } else {
-                    "Type this passkey on the keyboard, then press Enter:"
-                }
-                .yellow()
-                .bold(),
-                code.green().bold()
-            );
-            println!();
-        }
         Event::BatteryLevel { level } => {
             println!("  Battery: {}%", level.to_string().bold());
         }
@@ -135,8 +111,6 @@ pub fn profile_name(id: u8) -> &'static str {
         1 => "MX Master 3S",
         2 => "Full Scroll Dial",
         3 => "Full Scroll Dial 16-bit",
-        4 => "Magic Trackpad 2",
-        5 => "Keyboard",
         _ => "Unknown",
     }
 }
@@ -789,10 +763,9 @@ pub fn cmd_set_os(transport: &mut Transport, os_name: &str) -> Result<()> {
         "windows" | "win" | "1" => 1,
         "linux" | "2" => 2,
         "macos" | "mac" | "3" => 3,
-        "standard" | "generic" | "4" => 4,
         _ => {
             eprintln!(
-                "{}: unknown OS '{}'. Valid: auto, windows, linux, macos, standard",
+                "{}: unknown OS '{}'. Valid: auto, windows, linux, macos",
                 "Error".red(),
                 os_name
             );
@@ -805,7 +778,6 @@ pub fn cmd_set_os(transport: &mut Transport, os_name: &str) -> Result<()> {
         1 => "Windows",
         2 => "Linux",
         3 => "macOS",
-        4 => "Standard bridge (no Magic Trackpad emulation)",
         _ => unreachable!(),
     };
 

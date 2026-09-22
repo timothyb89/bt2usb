@@ -43,40 +43,6 @@ cmd! {
 }
 
 cmd! {
-    /// Exit Sniff Mode (OGF=0x02, OCF=0x0004)
-    ///
-    /// Returns the connection to Active mode. Either side of the link may
-    /// request it. Returns CommandStatus; ModeChange event follows.
-    ///
-    /// Hosts use this to keep a HID link responsive: a device idling in sniff
-    /// delivers input only at its sniff anchor points, so on the first report
-    /// the host exits sniff and the rest of the burst (typing, mouse motion)
-    /// flows with no added latency. The device re-enters sniff on its own
-    /// idle timer.
-    ExitSniffMode(LINK_POLICY, 0x0004) {
-        ExitSniffModeParams {
-            handle: ConnHandle,
-        }
-        Return = ();
-    }
-}
-
-cmd! {
-    /// Write Default Link Policy Settings (OGF=0x02, OCF=0x000F)
-    ///
-    /// Link policy applied to every new connection (see
-    /// `WriteLinkPolicySettings` for the bit layout). Role switch must be
-    /// allowed here for `AcceptConnectionRequest` with `Role::Central` to
-    /// actually make us master of an inbound link.
-    WriteDefaultLinkPolicySettings(LINK_POLICY, 0x000f) {
-        WriteDefaultLinkPolicySettingsParams {
-            default_link_policy_settings: u16,
-        }
-        Return = ();
-    }
-}
-
-cmd! {
     /// Sniff Subrating (OGF=0x02, OCF=0x0011)
     ///
     /// Layered on top of Sniff mode. Lets the link manager extend the effective
@@ -133,29 +99,5 @@ cmd! {
     }
 }
 
-cmd! {
-    /// Write Scan Enable (OGF=0x03, OCF=0x001A)
-    ///
-    /// Controls whether the local device answers inquiries and/or pages.
-    /// Page scan must be on for a bonded HID device to reconnect on its own
-    /// (keyboards page the host when a key is pressed after a link loss).
-    WriteScanEnable(CONTROL_BASEBAND, 0x001a) {
-        WriteScanEnableParams {
-            scan_enable: u8,
-        }
-        Return = ();
-    }
-}
-
-/// Scan Enable: no scans (not discoverable, not connectable).
-pub const SCAN_ENABLE_NONE: u8 = 0x00;
-/// Scan Enable: inquiry scan only (discoverable, not connectable).
-pub const SCAN_ENABLE_INQUIRY: u8 = 0x01;
-/// Scan Enable: page scan only (connectable, not discoverable).
-pub const SCAN_ENABLE_PAGE: u8 = 0x02;
-/// Scan Enable: inquiry and page scan (discoverable and connectable).
-pub const SCAN_ENABLE_INQUIRY_AND_PAGE: u8 = 0x03;
-
 /// Link policy setting bits.
-pub const LINK_POLICY_ENABLE_ROLE_SWITCH: u16 = 0x0001;
 pub const LINK_POLICY_ENABLE_SNIFF: u16 = 0x0004;

@@ -1,13 +1,12 @@
 # bt2usb
 
-Bluetooth HID to USB HID Bridge for Raspberry Pi Pico W.
+BLE HID to USB HID Bridge for Raspberry Pi Pico W.
 
 ## Overview
 
-This firmware connects to Bluetooth HID devices (BLE mice and dials, Classic
-Bluetooth keyboards and trackpads) and translates their input into USB HID,
-allowing them to be used with a USB switch between computers without
-re-pairing.
+This firmware connects to Bluetooth LE HID devices (mainly mice) and translates
+their input into USB HID, allowing them to be used with a USB switch between
+computers without re-pairing.
 
 I built this to pair with the fantastic
 [Full Scroll Dial by Engineer Bo](https://www.youtube.com/watch?v=tzqJ1rJURgs)
@@ -46,10 +45,7 @@ standard HID and Magic Trackpad emulation, even on a USB switch.
   Dial
 - macOS support for high-res (smooth, pixel-level) scrolling via Magic Trackpad 2
   emulation
-- Supports up to 3 concurrently connected BLE devices plus one Classic
-  Bluetooth device
-- Classic Bluetooth keyboards (boot protocol), with Caps/Num/Scroll Lock LEDs
-  mirrored from the host
+- Supports up to 3 concurrently connected devices
 
 ## Device support notes
 
@@ -61,8 +57,6 @@ detected host OS, for reference:
 | Full Scroll Dial | Generic mouse with high-res scroll | Emulated Magic Trackpad 2 |
 | Generic mouse    | Generic mouse                      | Generic mouse (movement, clicks) + emulated MT2 (scrolling) |
 | Magic Trackpad 2* | Generic Precision Touchpad (PTP)   | Magic Trackpad 2 (emulated passthrough) |
-| Classic keyboard | Boot keyboard (6-key rollover)     | Boot keyboard (6-key rollover) |
-| Classic mouse    | Generic mouse                      | Generic mouse (movement, clicks) + emulated MT2 (scrolling) |
 
 _\* Both Lightning and USB-C variants of the Magic Trackpad 2 are supported_
 
@@ -75,15 +69,11 @@ Known to work:
 - Keychron M3 8K
 - Magic Trackpad 2 (Lightning and USB-C)
 
-Supported but not yet verified on hardware:
-- Classic Bluetooth keyboards (see [Keyboards](#keyboards-classic-bluetooth))
-- Classic Bluetooth mice (`set-profile <address> 0 --classic` after pairing)
-
 Not currently supported:
-- BLE keyboards (basic 8-byte reports may work by accident, untested)
-- Media/consumer keys and n-key rollover on Classic keyboards (boot protocol
-  only carries the standard 6-key report)
+- Keyboards
 - Game controllers
+
+We might consider supporting keyboards and game controllers in the future.
 
 ## Requirements
 
@@ -103,8 +93,7 @@ firmware](https://github.com/raspberrypi/debugprobe).
 
 ## TODOs
 
-- BLE keyboard inputs
-- Report-protocol keyboards (media keys, NKRO) — needs an SDP client
+- Keyboard inputs (Classic and BLE)
 - Pico 2W builds
 
 ## Flashing
@@ -156,7 +145,7 @@ $ bt2usb-cli setup-rules
 # Scan for pairable devices with interactive pairing
 $ bt2usb-cli scan
 
-# For BT Classic devices (keyboards, Magic Trackpad 2), use --classic
+# For BT Classic devices (e.g. Magic Trackpad 2), use --classic
 $ bt2usb-cli scan --classic
 
 # Connect to a device (if not done above)
@@ -198,51 +187,6 @@ translated to synthesized touch events as well. We have two modes for this:
   events are given mild acceleration and deceleration smoothing (with no
   acceleration), still approximately linear.
 
-### Keyboards (Classic Bluetooth)
-
-Classic Bluetooth keyboards are scanned for and paired like any other Classic
-device, from the web UI (Classic scan) or the CLI:
-
-```code
-$ bt2usb-cli scan --classic
-```
-
-Put the keyboard in pairing mode first. Keyboards are recognised from their
-Bluetooth device class and get the `Keyboard` profile automatically; the
-firmware then drives them in HID *boot protocol*, which needs no report
-descriptor. Keys are forwarded as a standard USB boot keyboard on every host
-OS, and the host's Caps/Num/Scroll Lock state is sent back to the keyboard's
-LEDs.
-
-Pairing works like this:
-
-1. **No PIN, usually.** The bridge has no screen or keypad, so Secure Simple
-   Pairing picks the "Just Works" model and most keyboards pair without any
-   code being typed.
-2. **Passkey fallback.** Some keyboards insist on man-in-the-middle protection
-   and refuse Just Works. The firmware then retries as a "display only" host,
-   and the keyboard asks for a passkey. The 6-digit passkey is shown in the
-   web UI (banner at the top of the page) and in the CLI's connect output.
-   Type it on the keyboard and press Enter.
-3. **Legacy keyboards** (pre-Bluetooth 2.1, no SSP) pair with a PIN. The
-   bridge always answers `0000`, so type `0000` and Enter on the keyboard when
-   prompted.
-
-After the first pairing the keyboard reconnects on its own: when the bridge
-is unplugged and plugged back in (or the keyboard sleeps), press any key and
-the keyboard pages the bridge, which accepts connections from bonded devices.
-The bridge does not page keyboards itself, so there is nothing to click.
-
-Latency: an idle keyboard sits in Bluetooth sniff mode and can only deliver a
-key at its next sniff anchor point. The bridge asks the link to leave sniff
-mode as soon as input arrives, so the first key after a pause may be a little
-late but the rest of the burst is not. The keyboard goes back to sniff on its
-own idle timer.
-
-Only one Classic device can be connected at a time, so a keyboard and a Magic
-Trackpad 2 can't be used together yet. Boot protocol carries the standard
-6-key report only: media keys, macros and n-key rollover are not forwarded.
-
 ### Magic Trackpad 2 input support
 
 The Magic Trackpad 2 is a Bluetooth Classic device and needs to be scanned for
@@ -264,62 +208,6 @@ Once connected it will emulate an appropriate device for the detected host OS
   for clicks works too. The hard-press force touch dictionary lookup doesn't
   work. Custom settings and third-party apps (like BetterTouchTool) aren't
   tested and probably won't work as expected.
-
-## Troubleshooting
-
-### It shows up as a Magic Trackpad on Windows or Linux
-
-That is the macOS personality: on a detected Mac the firmware emulates a Magic
-Trackpad 2, so the USB device reports Apple's vendor ID. Seeing it on another
-host means the boot-time OS probe guessed wrong.
-
-The probe fingerprints the host from how it enumerates USB, and macOS is
-inferred from requests the host does *not* make. A host that has already
-cached the device's descriptors can skip those same requests, so it is a
-guess that can go wrong. Check the "Host OS" field (web UI, or
-`bt2usb-cli status`) to see what was detected.
-
-To pin it, set the override and restart:
-
-```code
-$ bt2usb-cli set-os win     # or: linux, mac
-$ bt2usb-cli restart
-```
-
-In the web UI, use the "OS:" dropdown next to "Re-probe OS" and accept the
-restart prompt. "OS: Auto" hands control back to the probe. "Re-probe OS"
-forces a fresh probe without pinning anything.
-
-### The browser asks me to connect to a "Magic Trackpad"
-
-That entry is the bridge. On a detected Mac it takes on the Magic Trackpad
-identity, name included, so the chooser has nothing else to call it. Pick it.
-
-Older builds of the web UI matched the control interface by HID usage page
-alone. The emulated trackpad carries its own vendor collection on the same
-page, so the chooser offered both under that one name, and picking the wrong
-one made every request fail with "Failed to write the report". The filter now
-matches the usage as well, so only the control interface is offered.
-
-To avoid the name entirely, see below.
-
-### I want the plain bridge on a Mac, not a Magic Trackpad
-
-The Magic Trackpad personality earns its keep only for pointing devices: it
-is how macOS is given high-resolution scrolling, which it will not accept from
-an ordinary mouse. It does nothing for a keyboard, and it makes the bridge
-show up under Apple's vendor ID.
-
-To keep the plain `bt2usb` bridge device on a Mac:
-
-```code
-$ bt2usb-cli set-os standard
-$ bt2usb-cli restart
-```
-
-or pick "OS: Standard (no trackpad)" in the web UI. Keyboards and mice still
-work; what you give up is smooth pixel-level scrolling on macOS. `set-os auto`
-returns to automatic detection.
 
 ## Building
 

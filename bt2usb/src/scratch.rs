@@ -9,8 +9,7 @@
 //!   scratch[1] = boot phase  (0=Probe, 1=Configured)
 //!   scratch[2] = probe attempt counter
 //!   scratch[3] = magic sentinel (validates that values are ours)
-//!   scratch[4] = forced OS override (0=Auto/probe, 1-3=forced OS,
-//!                4=force the plain bridge identity)
+//!   scratch[4] = forced OS override (0=Auto/probe, 1-3=forced OS)
 //!                Cached from flash by Phase 1; checked by Phase 0 to skip probe.
 
 use defmt::*;
@@ -162,19 +161,9 @@ pub fn read_forced_os() -> Option<DetectedOs> {
     let val = scratch_read(SCRATCH_FORCED_OS);
     match val {
         1..=3 => Some(DetectedOs::from_u32(val)),
-        // 4 pins the plain bridge identity. `Unknown` is what the probe
-        // reports when it recognises nothing, and it selects the standard
-        // keyboard + mouse + touchpad device rather than the Magic Trackpad
-        // personality — which is what a Mac user who only bridges a keyboard
-        // wants, since the trackpad emulation exists for high-resolution
-        // scrolling and does nothing for keys.
-        FORCED_OS_STANDARD => Some(DetectedOs::Unknown),
         _ => None,
     }
 }
-
-/// Forced-OS value that pins the plain bridge identity on any host.
-pub const FORCED_OS_STANDARD: u32 = 4;
 
 /// Read and increment a persistent probe generation counter.
 ///
@@ -199,9 +188,12 @@ pub fn write_forced_os(os_val: u32) {
     if !scratch_valid() {
         scratch_write(SCRATCH_MAGIC, MAGIC_VALUE);
     }
-    match os_val {
-        0 => info!("Scratch: cleared forced OS (auto)"),
-        FORCED_OS_STANDARD => info!("Scratch: cached forced identity = standard bridge"),
-        v => info!("Scratch: cached forced OS = {}", DetectedOs::from_u32(v)),
+    if os_val > 0 {
+        info!(
+            "Scratch: cached forced OS = {}",
+            DetectedOs::from_u32(os_val)
+        );
+    } else {
+        info!("Scratch: cleared forced OS (auto)");
     }
 }

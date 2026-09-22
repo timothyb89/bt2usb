@@ -182,11 +182,6 @@ pub const EVT_LOG: u8 = 3;
 pub const EVT_BOND_STORED: u8 = 4;
 pub const EVT_BATTERY_LEVEL: u8 = 5;
 pub const EVT_DEFMT: u8 = 6;
-/// Classic pairing prompt: [address, passkey(u32), legacy_pin(bool)].
-/// SSP passkey entry: show `passkey` as 6 digits; the user types it on the
-/// keyboard and presses Enter. Legacy PIN: `passkey` is the fixed PIN (4
-/// digits, zero-padded) the user must type instead.
-pub const EVT_PAIRING_PROMPT: u8 = 7;
 
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -678,27 +673,6 @@ pub fn encode_event_bond_stored(buf: &mut [u8], address: &[u8; 6], profile_id: u
             .bytes(address)
             .unwrap()
             .u8(profile_id)
-            .unwrap();
-    })
-}
-
-/// Encode a Classic pairing prompt event.
-pub fn encode_event_pairing_prompt(
-    buf: &mut [u8],
-    address: &[u8; 6],
-    passkey: u32,
-    legacy_pin: bool,
-) -> EncResult {
-    cbor_encode(buf, |e| {
-        e.array(4)
-            .unwrap()
-            .u8(EVT_PAIRING_PROMPT)
-            .unwrap()
-            .bytes(address)
-            .unwrap()
-            .u32(passkey)
-            .unwrap()
-            .bool(legacy_pin)
             .unwrap();
     })
 }

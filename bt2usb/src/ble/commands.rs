@@ -298,11 +298,7 @@ pub async fn handle_set_config(
 /// The scratch register cache is updated by the RPC handler on Core 1.
 pub async fn handle_set_forced_os(flash: &mut Flash<'static, FLASH, Async, FLASH_SIZE>, os: u8) {
     let _ = preferences::store_multiplier(flash, preferences::PREF_KEY_FORCED_OS, os as u32).await;
-    // The scratch cache that boot actually reads is updated by the RPC
-    // handler as soon as the request arrives; this only makes it survive a
-    // power cycle.
-    info!("Forced OS preference stored: {} (restart to apply)", os);
-    rpc_log::info("Forced OS stored — restart to apply");
+    info!("Forced OS preference stored: {}", os);
 }
 
 /// Update the auto-connect flag for a bonded device and refresh the in-memory bond list.
