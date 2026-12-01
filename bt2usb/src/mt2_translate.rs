@@ -48,6 +48,8 @@ pub struct Mt2Passthrough {
     report_len: usize,
     /// Monotonic 16-bit USB timestamp, incremented by 32 per tick.
     timestamp: u16,
+    last_logged_bt_button: bool,
+    logged_bt_button: bool,
 }
 
 impl Mt2Passthrough {
@@ -57,6 +59,8 @@ impl Mt2Passthrough {
             report: [0u8; MAX_USB_REPORT],
             report_len: 0,
             timestamp: 10000,
+            last_logged_bt_button: false,
+            logged_bt_button: false,
         }
     }
 
@@ -67,6 +71,33 @@ impl Mt2Passthrough {
         let Some(info) = self.core.receive_bt_report(bt_data) else {
             return;
         };
+
+        // The MT2 BT report's low bit is its click state; the upper bits also
+        // carry timestamp data. Log state edges with pressure/touch context so
+        // we can distinguish source-state chatter from USB/macOS interpretation.
+        let bt_button = bt_data[1] & 0x01 != 0;
+        if !self.logged_bt_button || bt_button != self.last_logged_bt_button {
+            let (pressure, touch) = if info.n_points > 0 {
+                (bt_data[11], bt_data[7] & 0xC0)
+            } else {
+                (0, 0)
+            };
+            defmt::info!(
+                "[mt2] button BT #{} state={} raw={:02x} pressure={} touch={:02x}",
+                info.count,
+                bt_button,
+                bt_data[1],
+                pressure,
+                touch,
+            );
+            crate::rpc_log::info(if bt_button {
+                "MT2 BT button down"
+            } else {
+                "MT2 BT button up"
+            });
+            self.last_logged_bt_button = bt_button;
+            self.logged_bt_button = true;
+        }
         let n_points = info.n_points;
         let touch_bytes = n_points * 9;
 

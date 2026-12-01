@@ -523,16 +523,17 @@ pub fn encode_response_config(
 
 /// Encode a HID activity response.
 ///
-/// Wire format: `[RESP_HID_ACTIVITY, now_ticks_us, [[last_us, writes, report_id], ...]]`
+/// Wire format: `[RESP_HID_ACTIVITY, now_ticks_us, [[last_us, writes, report_id], ...], [rpc_tx_timeouts, rpc_control_queue_full]]`
 /// Timestamps are raw embassy tick counts (1 µs per tick on RP2040). The host
 /// computes "N ms ago" as `(now - last) / 1000`.
 pub fn encode_response_hid_activity(
     buf: &mut [u8],
     now_ticks_us: u64,
     entries: &[HidActivityEntry; HID_ACTIVITY_IFACE_COUNT],
+    rpc_counters: [u32; 2],
 ) -> EncResult {
     cbor_encode(buf, |e| {
-        e.array(3)
+        e.array(4)
             .unwrap()
             .u8(RESP_HID_ACTIVITY)
             .unwrap()
@@ -548,6 +549,10 @@ pub fn encode_response_hid_activity(
                 .unwrap()
                 .u8(entry.last_report_id)
                 .unwrap();
+        }
+        e.array(2).unwrap();
+        for counter in rpc_counters {
+            e.u32(counter).unwrap();
         }
     })
 }

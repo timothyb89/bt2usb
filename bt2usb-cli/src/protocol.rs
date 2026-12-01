@@ -409,6 +409,7 @@ pub enum Response {
     HidActivity {
         now_ticks_us: u64,
         entries: [HidActivityEntry; HID_ACTIVITY_IFACE_COUNT],
+        rpc_counters: Option<[u32; 2]>,
     },
 }
 
@@ -435,7 +436,7 @@ pub struct ConnectedDeviceInfo {
 
 pub fn decode_response(cbor: &[u8]) -> Result<Response, String> {
     let mut d = Decoder::new(cbor);
-    let _arr_len = d.array().map_err(|e| format!("array: {e}"))?;
+    let arr_len = d.array().map_err(|e| format!("array: {e}"))?;
     let resp_id = d.u8().map_err(|e| format!("resp_id: {e}"))?;
 
     match resp_id {
@@ -578,9 +579,21 @@ pub fn decode_response(cbor: &[u8]) -> Result<Response, String> {
                 entry.writes = d.u32().unwrap_or(0);
                 entry.last_report_id = d.u8().unwrap_or(0);
             }
+            let rpc_counters = if arr_len.is_some_and(|len| len >= 4) {
+                let count = d.array().map_err(|e| format!("RPC counters: {e}"))?;
+                if count != Some(2) {
+                    return Err("invalid RPC counters".into());
+                }
+                let tx_timeouts = d.u32().map_err(|e| format!("RPC TX timeouts: {e}"))?;
+                let queue_full = d.u32().map_err(|e| format!("RPC queue full: {e}"))?;
+                Some([tx_timeouts, queue_full])
+            } else {
+                None
+            };
             Ok(Response::HidActivity {
                 now_ticks_us,
                 entries,
+                rpc_counters,
             })
         }
         _ => Err(format!("unknown response id: {resp_id}")),
