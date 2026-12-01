@@ -369,6 +369,7 @@ async fn usb_hid_handler_task_mt2(
 
     let mut touch_synth = crate::mt2::TouchSynthesizer::new();
     let mut mt2_passthrough = crate::mt2_translate::Mt2Passthrough::new();
+    let mut last_mt2_button = false;
 
     // Periodic ticker for MT2 synthesis. Unlike Timer::after (which resets
     // on every loop iteration), Ticker fires at fixed intervals regardless
@@ -530,6 +531,7 @@ async fn usb_hid_handler_task_mt2(
             Either3::Third(_) => {
                 // MT2 passthrough tick: reclocked output at steady USB rate
                 if let Some((report, len)) = mt2_passthrough.tick() {
+                    let button = report[1] & 0x01 != 0;
                     crate::usb_hid::record_hid_write(
                         crate::usb_hid::HID_IFACE_MT2,
                         &report[..len],
@@ -537,6 +539,13 @@ async fn usb_hid_handler_task_mt2(
                     );
                     if let Err(e) = mt2_writer.write(&report[..len]).await {
                         warn!("MT2 passthrough tick write error: {:?}", e);
+                    } else if button != last_mt2_button {
+                        last_mt2_button = button;
+                        crate::rpc_log::info(if button {
+                            "MT2 ID 0x02 touch button down"
+                        } else {
+                            "MT2 ID 0x02 touch button up"
+                        });
                     }
                 }
                 // TouchSynthesizer tick: Dial scroll synthesis
@@ -671,6 +680,7 @@ pub fn start_core1_usb(usb: Peri<'static, USB>, detected_os: DetectedOs) -> ! {
     static STATE_KB: StaticCell<embassy_usb::class::hid::State> = StaticCell::new();
     static STATE_MOUSE: StaticCell<embassy_usb::class::hid::State> = StaticCell::new();
     static STATE_RPC: StaticCell<embassy_usb::class::hid::State> = StaticCell::new();
+    static RPC_HANDLER: StaticCell<crate::rpc::RpcRequestHandler> = StaticCell::new();
 
     static DEVICE_HANDLER: StaticCell<crate::usb_hid::UsbDeviceHandler> = StaticCell::new();
 
@@ -775,7 +785,7 @@ pub fn start_core1_usb(usb: Peri<'static, USB>, detected_os: DetectedOs) -> ! {
     // Vendor HID interface for RPC communication
     let rpc_config = embassy_usb::class::hid::Config {
         report_descriptor: VENDOR_RPC_REPORT_DESC,
-        request_handler: None,
+        request_handler: Some(RPC_HANDLER.init(crate::rpc::RpcRequestHandler::new())),
         poll_ms: 10,
         max_packet_size: 64,
     };

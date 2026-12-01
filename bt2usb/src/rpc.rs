@@ -5,10 +5,13 @@
 //! Also forwards log events when a client subscribes.
 
 use defmt::*;
-use embassy_futures::select::{select4, Either4};
+use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_rp::peripherals::USB;
 use embassy_rp::usb::Driver;
-use embassy_usb::class::hid::{HidReader, HidWriter};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_usb::class::hid::{HidReader, HidWriter, ReadError, ReportId, RequestHandler};
+use embassy_usb::control::OutResponse;
 
 use crate::ble_state::{
     BleCommand, BleEvent, BLE_CMD_CHANNEL, BLE_EVENT_CHANNEL, BONDS_RESPONSE_CHANNEL,
@@ -20,6 +23,65 @@ use crate::protocol::{self, ConnectionState, HEADER_SIZE, MSG_EVENT, MSG_REQUEST
 use crate::rpc_log::LOG_CHANNEL;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const RPC_REPORT_SIZE: usize = 64;
+
+/// Output reports sent with HID SET_REPORT on the control endpoint.
+///
+/// macOS HID clients use IOHIDDeviceSetReport for hidapi writes, while other
+/// hosts commonly use the interrupt OUT endpoint. Both transports feed the
+/// same RPC frame accumulator.
+struct RpcControlReport {
+    data: [u8; RPC_REPORT_SIZE],
+    len: usize,
+}
+
+static RPC_CONTROL_REPORTS: Channel<CriticalSectionRawMutex, RpcControlReport, 4> = Channel::new();
+
+/// Accept unnumbered RPC Output reports sent over the HID control endpoint.
+pub struct RpcRequestHandler;
+
+impl RpcRequestHandler {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl RequestHandler for RpcRequestHandler {
+    fn set_report(&mut self, id: ReportId, data: &[u8]) -> OutResponse {
+        if id != ReportId::Out(0) || data.is_empty() || data.len() > RPC_REPORT_SIZE {
+            return OutResponse::Rejected;
+        }
+
+        let mut report = RpcControlReport {
+            data: [0; RPC_REPORT_SIZE],
+            len: data.len(),
+        };
+        report.data[..data.len()].copy_from_slice(data);
+
+        match RPC_CONTROL_REPORTS.try_send(report) {
+            Ok(()) => OutResponse::Accepted,
+            Err(_) => {
+                warn!("RPC control OUT queue full; rejecting HID SET_REPORT");
+                OutResponse::Rejected
+            }
+        }
+    }
+}
+
+/// Read from either the interrupt OUT endpoint or a control SET_REPORT.
+async fn read_rpc_report(
+    reader: &mut HidReader<'static, Driver<'static, USB>, 64>,
+    buf: &mut [u8; RPC_REPORT_SIZE],
+) -> Result<usize, ReadError> {
+    match select(reader.read(buf), RPC_CONTROL_REPORTS.receive()).await {
+        Either::First(result) => result,
+        Either::Second(report) => {
+            buf[..report.len].copy_from_slice(&report.data[..report.len]);
+            Ok(report.len)
+        }
+    }
+}
 
 /// Send a complete COBS frame over HID, splitting into 64-byte reports as needed.
 /// Each HID report is zero-padded to exactly 64 bytes. Trailing zeros are harmless
@@ -84,7 +146,7 @@ pub async fn rpc_task(
 
     loop {
         match select4(
-            reader.read(&mut rx_buf),
+            read_rpc_report(&mut reader, &mut rx_buf),
             BLE_EVENT_CHANNEL.receive(),
             LOG_CHANNEL.receive(),
             DEFMT_CHANNEL.receive(),
@@ -527,6 +589,15 @@ async fn dispatch_request(
         protocol::Request::Restart => {
             let _ = BLE_CMD_CHANNEL.try_send(BleCommand::Restart);
             protocol::encode_response_ok(cbor_buf).unwrap_or(0)
+        }
+
+        protocol::Request::EnterBootloader => {
+            if BLE_CMD_CHANNEL.try_send(BleCommand::EnterBootloader).is_ok() {
+                protocol::encode_response_ok(cbor_buf).unwrap_or(0)
+            } else {
+                protocol::encode_response_error(cbor_buf, 2, "BOOTSEL request queue full")
+                    .unwrap_or(0)
+            }
         }
 
         protocol::Request::SetForcedOs { os } => {

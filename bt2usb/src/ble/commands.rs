@@ -389,3 +389,15 @@ pub async fn handle_restart() -> ! {
     Timer::after_millis(100).await;
     crate::system_reset();
 }
+
+/// Enter the RP2040 ROM USB bootloader so the host can flash a UF2.
+///
+/// This function does not return.
+pub async fn handle_enter_bootloader() -> ! {
+    info!("Entering RP2040 USB bootloader");
+    rpc_log::info("Entering BOOTSEL mode...");
+    // Let the RPC response reach the host before USB disconnects.
+    Timer::after_millis(250).await;
+    embassy_rp::rom_data::reset_to_usb_boot::ptr()(0, 0);
+    crate::system_reset();
+}

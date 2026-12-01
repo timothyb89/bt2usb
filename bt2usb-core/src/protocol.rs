@@ -66,6 +66,7 @@ pub const CMD_FACTORY_RESET: u8 = 24;
 pub const CMD_CLASSIC_SCAN: u8 = 25;
 pub const CMD_CLASSIC_SCAN_STOP: u8 = 26;
 pub const CMD_GET_HID_ACTIVITY: u8 = 27;
+pub const CMD_ENTER_BOOTLOADER: u8 = 28;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -112,6 +113,7 @@ pub enum Request {
     },
     AutoConnect,
     Restart,
+    EnterBootloader,
     ForceReprobe,
     /// Set forced OS override (0=Auto, 1=Windows, 2=Linux, 3=macOS).
     SetForcedOs {
@@ -312,6 +314,7 @@ pub fn decode_request(cbor: &[u8]) -> Result<Request, ProtocolError> {
         }
         CMD_AUTO_CONNECT => Ok(Request::AutoConnect),
         CMD_RESTART => Ok(Request::Restart),
+        CMD_ENTER_BOOTLOADER => Ok(Request::EnterBootloader),
         CMD_FORCE_REPROBE => Ok(Request::ForceReprobe),
         CMD_SET_FORCED_OS => {
             let os = d.u8().map_err(|_| ProtocolError::InvalidCbor)?;

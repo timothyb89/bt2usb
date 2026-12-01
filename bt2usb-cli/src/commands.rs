@@ -5,13 +5,21 @@
 
 use anyhow::Result;
 use colored::Colorize;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::*;
 use crate::transport::{format_address, parse_address, Message, Transport};
 
 /// Default request timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn unix_timestamp_millis() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("{}.{:03}", millis / 1000, millis % 1000)
+}
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -79,7 +87,7 @@ pub fn print_event(event: &Event) {
                 2 => format!("[{level_str}]").yellow().to_string(),
                 _ => format!("[{level_str}]").red().to_string(),
             };
-            println!("  {colored} {message}");
+            println!("  [{}] {colored} {message}", unix_timestamp_millis());
         }
         Event::BondStored {
             address,
@@ -739,6 +747,17 @@ pub fn cmd_restart(transport: &mut Transport) -> Result<()> {
     let (resp, _) = transport.request_simple(CMD_RESTART, DEFAULT_TIMEOUT)?;
     check_ok(&resp)?;
     println!("{}", "Device restart initiated.".green());
+    Ok(())
+}
+
+pub fn cmd_bootloader(transport: &mut Transport) -> Result<()> {
+    println!("{}", "Entering RP2040 BOOTSEL mode...".cyan());
+    let (resp, _) = transport.request_simple(CMD_ENTER_BOOTLOADER, DEFAULT_TIMEOUT)?;
+    check_ok(&resp)?;
+    println!(
+        "{}",
+        "Pico is rebooting to BOOTSEL. The RPI-RP2 volume should appear shortly.".green()
+    );
     Ok(())
 }
 
