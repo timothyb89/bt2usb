@@ -23,3 +23,4 @@ rustflags = [
 # and `cargo build-firmware-release` pick it up regardless of cwd.
 [env]
 EMBASSY_USB_MAX_HANDLER_COUNT = "8"
+EMBASSY_USB_MAX_INTERFACE_COUNT = "5"

@@ -349,11 +349,60 @@ fn extract_mouse_heuristic(event: &HidReportEvent) -> (u8, i8, i8, i16) {
     (buttons, x, y, wheel)
 }
 
+// Use Pointer as the application usage. For Apple VID/PID 05AC:0265,
+// macOS selects the trackpad event driver for interfaces with Mouse usage.
+const MT2_BUTTON_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, // Generic Desktop
+    0x09, 0x01, // Pointer
+    0xA1, 0x01, // Application collection
+    0x05, 0x09, // Button page
+    0x19, 0x01, // Button 1
+    0x29, 0x03, // Button 3
+    0x15, 0x00, // Logical minimum 0
+    0x25, 0x01, // Logical maximum 1
+    0x95, 0x03, // Three buttons
+    0x75, 0x01, // One bit each
+    0x81, 0x02, // Input (Data, Variable, Absolute)
+    0x95, 0x01, // One padding field
+    0x75, 0x05, // Five bits
+    0x81, 0x01, // Input (Constant)
+    0x05, 0x01, // Generic Desktop
+    0x09, 0x30, // X
+    0x09, 0x31, // Y
+    0x15, 0x81, // Logical minimum -127
+    0x25, 0x7F, // Logical maximum 127
+    0x95, 0x02, // Two axes
+    0x75, 0x08, // Eight bits each
+    0x81, 0x06, // Input (Data, Variable, Relative)
+    0xC0,       // End application collection
+];
+
+async fn write_mouse_button_state(
+    writer: &mut HidWriter<'static, Driver<'static, USB>, 3>,
+    buttons: u8,
+    last_buttons: &mut u8,
+) {
+    let buttons = buttons & 0x07;
+    if buttons == *last_buttons {
+        return;
+    }
+
+    let report = [buttons, 0, 0];
+    if let Err(e) = writer.write(&report).await {
+        warn!("MT2 mouse button write error: {:?}", e);
+    } else {
+        *last_buttons = buttons;
+        crate::rpc_log::info(if buttons & 0x01 != 0 {
+            "MT2 Pointer button down"
+        } else {
+            "MT2 Pointer button up"
+        });
+    }
+}
+
 // ============ MT2 HID Handler Task (macOS) ============
 
-/// Tick interval for MT2 continuous touch report streaming (~250 Hz).
-/// The real MT2 uses ~91 Hz (11ms) over USB, but we can go faster to
-/// improve smoothness when the input source (BLE) has lower/variable rate.
+/// Tick interval for touch interpolation and Dial scroll synthesis.
 const MT2_TICK_MS: u64 = 4;
 
 /// USB HID handler task for macOS mode (with MT2 trackpad).
@@ -364,12 +413,18 @@ const MT2_TICK_MS: u64 = 4;
 async fn usb_hid_handler_task_mt2(
     mut keyboard_writer: HidWriter<'static, Driver<'static, USB>, 8>,
     mut mt2_writer: HidWriter<'static, Driver<'static, USB>, 64>,
+    mut button_writer: HidWriter<'static, Driver<'static, USB>, 3>,
 ) {
     info!("USB HID handler task started (macOS/MT2 mode), waiting for BLE reports...");
 
     let mut touch_synth = crate::mt2::TouchSynthesizer::new();
     let mut mt2_passthrough = crate::mt2_translate::Mt2Passthrough::new();
+    let mut mt2_ble_slot: Option<usize> = None;
+    let mut mt2_uses_classic = false;
+    let mut mt2_was_connected = false;
     let mut last_mt2_button = false;
+    let mut last_emitted_buttons = 0u8;
+    let mut external_mouse_buttons = [0u8; crate::ble::slots::MAX_CONNECTIONS];
 
     // Periodic ticker for MT2 synthesis. Unlike Timer::after (which resets
     // on every loop iteration), Ticker fires at fixed intervals regardless
@@ -397,6 +452,11 @@ async fn usb_hid_handler_task_mt2(
                 HidReportType::Mouse
                     if event.profile == crate::device_profile::DeviceProfile::MagicTrackpad =>
                 {
+                    let slot = event.slot_index as usize;
+                    mt2_uses_classic = slot >= crate::ble::slots::MAX_CONNECTIONS;
+                    mt2_ble_slot = if mt2_uses_classic { None } else { Some(slot) };
+                    mt2_was_connected = true;
+
                     // MT2 reclocked passthrough: store raw BT report for steady-rate output
                     if !crate::mt2::MT_ENABLED.load(Ordering::Relaxed) {
                         debug!("MT2: report received but MT not yet enabled");
@@ -406,7 +466,7 @@ async fn usb_hid_handler_task_mt2(
                 }
                 HidReportType::Mouse => {
                     // Non-MT2 BLE devices: split into cursor + scroll paths.
-                    // Buttons/X/Y → Report ID 0x02 (MT2 mouse collection)
+                    // X/Y → movement-only Report ID 0x02; buttons → ID 0x01
                     // Wheel → TouchSynthesizer → Report ID 0x44 (MT2 touch)
 
                     // Extract mouse fields via layout-aware path or heuristic.
@@ -473,13 +533,30 @@ async fn usb_hid_handler_task_mt2(
                         (b, x, y, w, true)
                     };
 
-                    // Forward buttons/cursor via MT2 mouse collection (Report ID 0x02)
-                    // This works regardless of MT_ENABLED — the mouse collection is
-                    // always present in the MT2 descriptor.
-                    if buttons != 0 || x != 0 || y != 0 {
+                    // Keep each BLE mouse's button level so the shared MB1
+                    // collection only emits real state changes (including release).
+                    let slot = event.slot_index as usize;
+                    if let Some(slot_buttons) = external_mouse_buttons.get_mut(slot) {
+                        *slot_buttons = buttons;
+                    }
+                    let combined_buttons = external_mouse_buttons
+                        .iter()
+                        .copied()
+                        .fold(0, |all, current| all | current)
+                        | u8::from(last_mt2_button);
+                    write_mouse_button_state(
+                        &mut button_writer,
+                        combined_buttons,
+                        &mut last_emitted_buttons,
+                    )
+                    .await;
+
+                    // Report ID 0x02 has no button usages, so cursor movement
+                    // cannot release a button held by another Mac input device.
+                    if x != 0 || y != 0 {
                         let mut buf = [0u8; 8];
                         buf[0] = 0x02; // Report ID
-                        buf[1] = buttons;
+                        buf[1] = 0; // Constant reserved byte
                         buf[2] = x as u8;
                         buf[3] = y as u8;
                         // bytes 4-7: padding (matches MT2 descriptor)
@@ -529,9 +606,22 @@ async fn usb_hid_handler_task_mt2(
                 debug!("MT2: battery update received (not forwarded)");
             }
             Either3::Third(_) => {
+                let mt2_connected = if mt2_uses_classic {
+                    crate::ble::slots::is_classic_connected()
+                } else if let Some(slot) = mt2_ble_slot {
+                    !crate::ble::slots::is_slot_idle(slot)
+                } else {
+                    false
+                };
+                if mt2_was_connected && !mt2_connected {
+                    info!("[mt2] source disconnected; releasing mouse button state");
+                    mt2_passthrough = crate::mt2_translate::Mt2Passthrough::new();
+                    last_mt2_button = false;
+                }
+                mt2_was_connected = mt2_connected;
+
                 // MT2 passthrough tick: reclocked output at steady USB rate
-                if let Some((report, len)) = mt2_passthrough.tick() {
-                    let button = report[1] & 0x01 != 0;
+                if let Some((report, len, button)) = mt2_passthrough.tick() {
                     crate::usb_hid::record_hid_write(
                         crate::usb_hid::HID_IFACE_MT2,
                         &report[..len],
@@ -539,15 +629,28 @@ async fn usb_hid_handler_task_mt2(
                     );
                     if let Err(e) = mt2_writer.write(&report[..len]).await {
                         warn!("MT2 passthrough tick write error: {:?}", e);
-                    } else if button != last_mt2_button {
-                        last_mt2_button = button;
-                        crate::rpc_log::info(if button {
-                            "MT2 ID 0x02 touch button down"
-                        } else {
-                            "MT2 ID 0x02 touch button up"
-                        });
+                    }
+                    last_mt2_button = button;
+                }
+
+                // Drop state from BLE mouse slots that disconnected while held.
+                for (slot, buttons) in external_mouse_buttons.iter_mut().enumerate() {
+                    if crate::ble::slots::is_slot_idle(slot) {
+                        *buttons = 0;
                     }
                 }
+                let combined_buttons = external_mouse_buttons
+                    .iter()
+                    .copied()
+                    .fold(0, |all, current| all | current)
+                    | u8::from(last_mt2_button);
+                write_mouse_button_state(
+                    &mut button_writer,
+                    combined_buttons,
+                    &mut last_emitted_buttons,
+                )
+                .await;
+
                 // TouchSynthesizer tick: Dial scroll synthesis
                 if let Some(report) = touch_synth.tick() {
                     crate::usb_hid::record_hid_write(crate::usb_hid::HID_IFACE_MT2, &report, true);
@@ -796,6 +899,24 @@ pub fn start_core1_usb(usb: Peri<'static, USB>, detected_os: DetectedOs) -> ! {
     );
     let (rpc_reader, rpc_writer) = rpc_hid.split();
 
+    // Append the button interface so the MT2, actuator and RPC interface
+    // numbers remain stable.
+    static STATE_MT2_BUTTON: StaticCell<embassy_usb::class::hid::State> = StaticCell::new();
+    let mt2_button_writer = if is_macos {
+        Some(HidWriter::<_, 3>::new(
+            &mut builder,
+            STATE_MT2_BUTTON.init(embassy_usb::class::hid::State::new()),
+            embassy_usb::class::hid::Config {
+                report_descriptor: MT2_BUTTON_REPORT_DESC,
+                request_handler: None,
+                poll_ms: 1,
+                max_packet_size: 8,
+            },
+        ))
+    } else {
+        None
+    };
+
     let usb_dev = builder.build();
     info!(
         "[core1] USB HID device initialized ({})",
@@ -808,14 +929,14 @@ pub fn start_core1_usb(usb: Peri<'static, USB>, detected_os: DetectedOs) -> ! {
         spawner.spawn(crate::watchdog::core1_tick_task()).unwrap();
 
         // Spawn the appropriate HID handler task based on OS
-        match (mt2_writer, mouse_writer, ptp_writer) {
-            (Some(mt2_w), _, _) => {
-                // macOS: MT2 trackpad for scroll, no mouse interface
+        match (mt2_writer, mt2_button_writer, mouse_writer, ptp_writer) {
+            (Some(mt2_w), Some(button_w), _, _) => {
+                // macOS: native MT2 touch with separate generic button reports
                 spawner
-                    .spawn(usb_hid_handler_task_mt2(kb_writer, mt2_w))
+                    .spawn(usb_hid_handler_task_mt2(kb_writer, mt2_w, button_w))
                     .unwrap();
             }
-            (None, Some(mouse_w), Some(ptp_w)) => {
+            (None, None, Some(mouse_w), Some(ptp_w)) => {
                 // Windows/Linux: standard mouse + PTP touchpad
                 spawner
                     .spawn(usb_hid_handler_task_standard(kb_writer, mouse_w, ptp_w))
