@@ -123,6 +123,7 @@ fn cmd_logs_defmt(
     };
 
     let mut version_checked = false;
+    let mut connection_error_reported = false;
 
     loop {
         // Ensure we have a connection
@@ -133,10 +134,19 @@ fn cmd_logs_defmt(
                     match Transport::connect() {
                         Ok(new_t) => {
                             transport = Some(new_t);
-                            eprintln!(" {}", "connected".green());
+                            if connection_error_reported {
+                                eprintln!(" {}", "connected".green());
+                            }
+                            connection_error_reported = false;
                             break;
                         }
-                        Err(_) => std::thread::sleep(POLL_INTERVAL),
+                        Err(err) => {
+                            if !connection_error_reported {
+                                eprintln!("Waiting for bt2usb HID device: {err:#}");
+                                connection_error_reported = true;
+                            }
+                            std::thread::sleep(POLL_INTERVAL);
+                        }
                     }
                 }
                 transport.as_mut().unwrap()
@@ -173,9 +183,9 @@ fn cmd_logs_defmt(
             check_ok(&resp)
         })();
 
-        if subscribe_result.is_err() {
+        if let Err(err) = subscribe_result {
+            eprintln!("Defmt log subscription failed: {err:#}");
             transport = None;
-            eprint!("{}", "Waiting for device...".dimmed());
             std::thread::sleep(POLL_INTERVAL);
             continue;
         }
@@ -223,7 +233,9 @@ fn cmd_logs_text(transport: &mut Transport, level: u8, timeout_secs: u64) -> Res
     check_ok(&resp)?;
 
     let level_name = log_level_name(level);
-    println!("Streaming text logs (level >= {level_name})... Press Ctrl+C to stop.");
+    println!(
+        "Streaming text logs (level >= {level_name}; timestamps are Unix seconds)... Press Ctrl+C to stop."
+    );
     println!();
 
     let stream_timeout = if timeout_secs == 0 {

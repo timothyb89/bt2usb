@@ -24,12 +24,11 @@ pub const MT2_PRODUCT: &str = "Magic Trackpad";
 /// Set when macOS sends SET_REPORT(Feature(0x02), [0x01]).
 pub static MT_ENABLED: AtomicBool = AtomicBool::new(false);
 
-// ============ Interface 1: Mouse + Trackpad (01/02) ============
+// ============ Interface 1: Mouse + Trackpad ============
 
-/// HID report descriptor for Interface 1 — byte-for-byte match of the real MT2.
-///
-/// 110 bytes, identical to the real Magic Trackpad 2. Contains:
-///   Collection 1: Mouse (Generic Desktop) — Report ID 0x02, 7 bytes
+/// HID report descriptor for Interface 1, with separate physical buttons.
+///   Collection 1: Mouse movement (Generic Desktop) — Report ID 0x02,
+///     X/Y plus padding; button state is deliberately absent.
 ///   Collection 2: Digitizer Touch Pad — Report ID 0x3F, 16 bytes vendor
 ///   Collection 3: Vendor Multitouch — Report ID 0x44, 1387 bytes
 ///
@@ -44,18 +43,13 @@ pub const TRACKPAD_REPORT_DESC: &[u8] = &[
     0xA1, 0x01, // Collection (Application)
     0x09, 0x01, //   Usage (Pointer)
     0xA1, 0x00, //   Collection (Physical)
-    0x05, 0x09, //     Usage Page (Button)
-    0x19, 0x01, //     Usage Minimum (1)
-    0x29, 0x03, //     Usage Maximum (3)
-    0x15, 0x00, //     Logical Minimum (0)
-    0x25, 0x01, //     Logical Maximum (1)
     0x85, 0x02, //     Report ID (2)
-    0x95, 0x03, //     Report Count (3)
-    0x75, 0x01, //     Report Size (1)
-    0x81, 0x02, //     Input (Data, Variable, Absolute)
+    // Reserve byte 1 so X/Y stay at their native offsets, but do not declare
+    // buttons in this continuously updated movement collection. Repeated
+    // button=0 reports here can release MB1 coming from another mouse device.
+    0x75, 0x08, //     Report Size (8)
     0x95, 0x01, //     Report Count (1)
-    0x75, 0x05, //     Report Size (5)
-    0x81, 0x01, //     Input (Constant) - padding
+    0x81, 0x01, //     Input (Constant) - reserved byte
     0x05, 0x01, //     Usage Page (Generic Desktop)
     0x09, 0x30, //     Usage (X)
     0x09, 0x31, //     Usage (Y)
@@ -64,7 +58,7 @@ pub const TRACKPAD_REPORT_DESC: &[u8] = &[
     0x75, 0x08, //     Report Size (8)
     0x95, 0x02, //     Report Count (2)
     0x81, 0x06, //     Input (Data, Variable, Relative)
-    0x95, 0x04, //     Report Count (4)
+    0x95, 0x04, //     Report Count (4, as in the original MT2 descriptor)
     0x75, 0x08, //     Report Size (8)
     0x81, 0x01, //     Input (Constant) - padding
     0xC0, //   End Collection (Physical)

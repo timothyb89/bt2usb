@@ -5,13 +5,21 @@
 
 use anyhow::Result;
 use colored::Colorize;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::protocol::*;
 use crate::transport::{format_address, parse_address, Message, Transport};
 
 /// Default request timeout.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn unix_timestamp_millis() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("{}.{:03}", millis / 1000, millis % 1000)
+}
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -79,7 +87,7 @@ pub fn print_event(event: &Event) {
                 2 => format!("[{level_str}]").yellow().to_string(),
                 _ => format!("[{level_str}]").red().to_string(),
             };
-            println!("  {colored} {message}");
+            println!("  [{}] {colored} {message}", unix_timestamp_millis());
         }
         Event::BondStored {
             address,
@@ -650,6 +658,7 @@ fn print_hid_activity_snapshot(
     now_ticks_us: u64,
     entries: &[HidActivityEntry; HID_ACTIVITY_IFACE_COUNT],
     prev_writes: Option<&[u32; HID_ACTIVITY_IFACE_COUNT]>,
+    rpc_counters: Option<[u32; 2]>,
 ) {
     println!(
         "{:<10}  {:>14}  {:>10}  {:>10}  {:>9}",
@@ -691,47 +700,40 @@ fn print_hid_activity_snapshot(
             report_id,
         );
     }
+    if let Some([tx_timeouts, control_queue_full]) = rpc_counters {
+        println!("RPC TX timeouts: {tx_timeouts}  Control OUT queue full: {control_queue_full}");
+    }
 }
 
 pub fn cmd_hid_activity(transport: &mut Transport, watch_secs: Option<u64>) -> Result<()> {
-    let poll_once =
-        |t: &mut Transport| -> Result<(u64, [HidActivityEntry; HID_ACTIVITY_IFACE_COUNT])> {
-            let (resp, _) = t.request_simple(CMD_GET_HID_ACTIVITY, DEFAULT_TIMEOUT)?;
-            match resp {
-                Response::HidActivity {
-                    now_ticks_us,
-                    entries,
-                } => Ok((now_ticks_us, entries)),
-                Response::Error { code, message } => {
-                    anyhow::bail!("Device error (code {code}): {message}")
-                }
-                other => anyhow::bail!("Unexpected response: {other:?}"),
-            }
-        };
-
-    match watch_secs {
-        None => {
-            let (now, entries) = poll_once(transport)?;
-            print_hid_activity_snapshot(now, &entries, None);
-        }
-        Some(interval) => {
-            let interval = interval.max(1);
-            println!(
-                "{} (every {}s, Ctrl+C to stop)",
-                "Watching HID activity".cyan(),
-                interval,
-            );
-            let mut prev_writes: Option<[u32; HID_ACTIVITY_IFACE_COUNT]> = None;
-            loop {
-                let (now, entries) = poll_once(transport)?;
-                println!();
-                print_hid_activity_snapshot(now, &entries, prev_writes.as_ref());
-                prev_writes = Some(entries.map(|e| e.writes));
-                std::thread::sleep(Duration::from_secs(interval));
-            }
-        }
+    let interval = watch_secs.map(|seconds| seconds.max(1));
+    if let Some(seconds) = interval {
+        println!(
+            "{} (every {}s, Ctrl+C to stop)",
+            "Watching HID activity".cyan(),
+            seconds,
+        );
     }
-    Ok(())
+
+    let mut prev_writes = None;
+    loop {
+        let (response, _) = transport.request_simple(CMD_GET_HID_ACTIVITY, DEFAULT_TIMEOUT)?;
+        let Response::HidActivity {
+            now_ticks_us,
+            entries,
+            rpc_counters,
+        } = response else {
+            check_ok(&response)?;
+            anyhow::bail!("Unexpected response: {response:?}");
+        };
+        if interval.is_some() {
+            println!();
+        }
+        print_hid_activity_snapshot(now_ticks_us, &entries, prev_writes.as_ref(), rpc_counters);
+        let Some(seconds) = interval else { return Ok(()) };
+        prev_writes = Some(entries.map(|entry| entry.writes));
+        std::thread::sleep(Duration::from_secs(seconds));
+    }
 }
 
 pub fn cmd_restart(transport: &mut Transport) -> Result<()> {
@@ -739,6 +741,17 @@ pub fn cmd_restart(transport: &mut Transport) -> Result<()> {
     let (resp, _) = transport.request_simple(CMD_RESTART, DEFAULT_TIMEOUT)?;
     check_ok(&resp)?;
     println!("{}", "Device restart initiated.".green());
+    Ok(())
+}
+
+pub fn cmd_bootloader(transport: &mut Transport) -> Result<()> {
+    println!("{}", "Entering RP2040 BOOTSEL mode...".cyan());
+    let (resp, _) = transport.request_simple(CMD_ENTER_BOOTLOADER, DEFAULT_TIMEOUT)?;
+    check_ok(&resp)?;
+    println!(
+        "{}",
+        "Pico is rebooting to BOOTSEL. The RPI-RP2 volume should appear shortly.".green()
+    );
     Ok(())
 }
 

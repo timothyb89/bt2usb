@@ -49,6 +49,8 @@ pub enum BleCommand {
     },
     /// Restart the system.
     Restart,
+    /// Reset the RP2040 into the ROM USB bootloader.
+    EnterBootloader,
     /// Set a configuration value and persist to flash.
     SetConfig { key: u8, value: u32 },
     /// Set forced OS override (0=Auto, 1-3=forced) and persist to flash.

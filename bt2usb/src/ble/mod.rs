@@ -663,6 +663,10 @@ async fn connection_manager_loop<
                 commands::handle_restart().await;
             }
 
+            BleCommand::EnterBootloader => {
+                commands::handle_enter_bootloader().await;
+            }
+
             BleCommand::FactoryReset => {
                 // Disconnect all first
                 for (i, ch) in SLOT_CMD_CHANNELS.iter().enumerate() {

@@ -66,6 +66,7 @@ pub const CMD_FACTORY_RESET: u8 = 24;
 pub const CMD_CLASSIC_SCAN: u8 = 25;
 pub const CMD_CLASSIC_SCAN_STOP: u8 = 26;
 pub const CMD_GET_HID_ACTIVITY: u8 = 27;
+pub const CMD_ENTER_BOOTLOADER: u8 = 28;
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -112,6 +113,7 @@ pub enum Request {
     },
     AutoConnect,
     Restart,
+    EnterBootloader,
     ForceReprobe,
     /// Set forced OS override (0=Auto, 1=Windows, 2=Linux, 3=macOS).
     SetForcedOs {
@@ -312,6 +314,7 @@ pub fn decode_request(cbor: &[u8]) -> Result<Request, ProtocolError> {
         }
         CMD_AUTO_CONNECT => Ok(Request::AutoConnect),
         CMD_RESTART => Ok(Request::Restart),
+        CMD_ENTER_BOOTLOADER => Ok(Request::EnterBootloader),
         CMD_FORCE_REPROBE => Ok(Request::ForceReprobe),
         CMD_SET_FORCED_OS => {
             let os = d.u8().map_err(|_| ProtocolError::InvalidCbor)?;
@@ -520,16 +523,17 @@ pub fn encode_response_config(
 
 /// Encode a HID activity response.
 ///
-/// Wire format: `[RESP_HID_ACTIVITY, now_ticks_us, [[last_us, writes, report_id], ...]]`
+/// Wire format: `[RESP_HID_ACTIVITY, now_ticks_us, [[last_us, writes, report_id], ...], [rpc_tx_timeouts, rpc_control_queue_full]]`
 /// Timestamps are raw embassy tick counts (1 µs per tick on RP2040). The host
 /// computes "N ms ago" as `(now - last) / 1000`.
 pub fn encode_response_hid_activity(
     buf: &mut [u8],
     now_ticks_us: u64,
     entries: &[HidActivityEntry; HID_ACTIVITY_IFACE_COUNT],
+    rpc_counters: [u32; 2],
 ) -> EncResult {
     cbor_encode(buf, |e| {
-        e.array(3)
+        e.array(4)
             .unwrap()
             .u8(RESP_HID_ACTIVITY)
             .unwrap()
@@ -545,6 +549,10 @@ pub fn encode_response_hid_activity(
                 .unwrap()
                 .u8(entry.last_report_id)
                 .unwrap();
+        }
+        e.array(2).unwrap();
+        for counter in rpc_counters {
+            e.u32(counter).unwrap();
         }
     })
 }

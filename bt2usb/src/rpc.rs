@@ -4,11 +4,17 @@
 //! to the BLE state machine, and encodes responses + events back.
 //! Also forwards log events when a client subscribes.
 
+use core::sync::atomic::Ordering::Relaxed;
+
 use defmt::*;
-use embassy_futures::select::{select4, Either4};
+use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_rp::peripherals::USB;
 use embassy_rp::usb::Driver;
-use embassy_usb::class::hid::{HidReader, HidWriter};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_usb::class::hid::{HidReader, HidWriter, ReadError, ReportId, RequestHandler};
+use embassy_usb::control::OutResponse;
+use portable_atomic::AtomicU32;
 
 use crate::ble_state::{
     BleCommand, BleEvent, BLE_CMD_CHANNEL, BLE_EVENT_CHANNEL, BONDS_RESPONSE_CHANNEL,
@@ -21,23 +27,100 @@ use crate::rpc_log::LOG_CHANNEL;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Send a complete COBS frame over HID, splitting into 64-byte reports as needed.
-/// Each HID report is zero-padded to exactly 64 bytes. Trailing zeros are harmless
-/// because the COBS decoder treats 0x00 as a frame delimiter (empty frames are skipped).
-async fn send_frame(
-    writer: &mut HidWriter<'static, Driver<'static, USB>, 64>,
-    frame: &[u8],
-) -> Result<(), embassy_usb::driver::EndpointError> {
-    for chunk in frame.chunks(64) {
-        let mut buf = [0u8; 64];
-        buf[..chunk.len()].copy_from_slice(chunk);
-        crate::usb_hid::record_hid_write(crate::usb_hid::HID_IFACE_RPC, &buf, false);
-        writer.write(&buf).await?;
-    }
-    Ok(())
+const RPC_REPORT_SIZE: usize = 64;
+// Bound the whole frame so unread events cannot stop request processing.
+const RPC_TX_TIMEOUT: embassy_time::Duration = embassy_time::Duration::from_millis(100);
+static RPC_TX_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static RPC_CONTROL_QUEUE_FULL: AtomicU32 = AtomicU32::new(0);
+
+/// Output reports sent with HID SET_REPORT on the control endpoint.
+///
+/// macOS HID clients use IOHIDDeviceSetReport for hidapi writes, while other
+/// hosts commonly use the interrupt OUT endpoint. Both transports feed the
+/// same RPC frame accumulator.
+struct RpcControlReport {
+    data: [u8; RPC_REPORT_SIZE],
+    len: usize,
 }
 
-/// Encode a response and send it as a COBS frame.
+static RPC_CONTROL_REPORTS: Channel<CriticalSectionRawMutex, RpcControlReport, 4> = Channel::new();
+
+/// Accept unnumbered RPC Output reports sent over the HID control endpoint.
+pub struct RpcRequestHandler;
+
+impl RpcRequestHandler {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl RequestHandler for RpcRequestHandler {
+    fn set_report(&mut self, id: ReportId, data: &[u8]) -> OutResponse {
+        if id != ReportId::Out(0) || data.is_empty() || data.len() > RPC_REPORT_SIZE {
+            return OutResponse::Rejected;
+        }
+
+        let mut report = RpcControlReport {
+            data: [0; RPC_REPORT_SIZE],
+            len: data.len(),
+        };
+        report.data[..data.len()].copy_from_slice(data);
+
+        match RPC_CONTROL_REPORTS.try_send(report) {
+            Ok(()) => OutResponse::Accepted,
+            Err(_) => {
+                RPC_CONTROL_QUEUE_FULL.fetch_add(1, Relaxed);
+                OutResponse::Rejected
+            }
+        }
+    }
+}
+
+/// Read from either the interrupt OUT endpoint or a control SET_REPORT.
+async fn read_rpc_report(
+    reader: &mut HidReader<'static, Driver<'static, USB>, 64>,
+    buf: &mut [u8; RPC_REPORT_SIZE],
+) -> Result<usize, ReadError> {
+    match select(reader.read(buf), RPC_CONTROL_REPORTS.receive()).await {
+        Either::First(result) => result,
+        Either::Second(report) => {
+            buf[..report.len].copy_from_slice(&report.data[..report.len]);
+            Ok(report.len)
+        }
+    }
+}
+
+/// Send a framed RPC message with a delimiter before and after the COBS body.
+/// The leading delimiter allows the receiver to recover from a partial send.
+async fn send_message(
+    writer: &mut HidWriter<'static, Driver<'static, USB>, 64>,
+    frame_buf: &mut [u8],
+    message_type: u8,
+    seq_id: u16,
+    body: &[u8],
+) {
+    frame_buf[0] = 0;
+    let len = 1 + framing::encode_frame(message_type, seq_id, body, &mut frame_buf[1..]);
+    let result = embassy_time::with_timeout(RPC_TX_TIMEOUT, async {
+        for chunk in frame_buf[..len].chunks(RPC_REPORT_SIZE) {
+            let mut buf = [0; RPC_REPORT_SIZE];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            writer.write(&buf).await?;
+            crate::usb_hid::record_hid_write(crate::usb_hid::HID_IFACE_RPC, &buf, false);
+        }
+        Ok::<(), embassy_usb::driver::EndpointError>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!("HID TX error: {:?}", err),
+        // A log here could generate another RPC event on a blocked endpoint.
+        Err(_) => {
+            RPC_TX_TIMEOUTS.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 async fn send_response(
     writer: &mut HidWriter<'static, Driver<'static, USB>, 64>,
     seq_id: u16,
@@ -45,23 +128,16 @@ async fn send_response(
     frame_buf: &mut [u8],
     cbor_len: usize,
 ) {
-    let frame_len = framing::encode_frame(MSG_RESPONSE, seq_id, &cbor_buf[..cbor_len], frame_buf);
-    if let Err(e) = send_frame(writer, &frame_buf[..frame_len]).await {
-        warn!("HID TX error: {:?}", e);
-    }
+    send_message(writer, frame_buf, MSG_RESPONSE, seq_id, &cbor_buf[..cbor_len]).await;
 }
 
-/// Encode an event and send it as a COBS frame (seq_id = 0).
 async fn send_event(
     writer: &mut HidWriter<'static, Driver<'static, USB>, 64>,
     cbor_buf: &[u8],
     frame_buf: &mut [u8],
     cbor_len: usize,
 ) {
-    let frame_len = framing::encode_frame(MSG_EVENT, 0, &cbor_buf[..cbor_len], frame_buf);
-    if let Err(e) = send_frame(writer, &frame_buf[..frame_len]).await {
-        warn!("HID TX error: {:?}", e);
-    }
+    send_message(writer, frame_buf, MSG_EVENT, 0, &cbor_buf[..cbor_len]).await;
 }
 
 /// RPC handler task - decodes requests, dispatches to BLE, encodes responses + events
@@ -76,7 +152,7 @@ pub async fn rpc_task(
     let mut rx_buf = [0u8; 64];
     let mut decoded_buf = [0u8; MAX_PAYLOAD_SIZE];
     let mut cbor_buf = [0u8; 256];
-    let mut frame_buf = [0u8; MAX_FRAME_SIZE];
+    let mut frame_buf = [0u8; MAX_FRAME_SIZE + 1];
     let mut last_state = ConnectionState::Disconnected;
     let mut log_subscribed = false;
     let mut log_min_level: u8 = 0;
@@ -84,7 +160,7 @@ pub async fn rpc_task(
 
     loop {
         match select4(
-            reader.read(&mut rx_buf),
+            read_rpc_report(&mut reader, &mut rx_buf),
             BLE_EVENT_CHANNEL.receive(),
             LOG_CHANNEL.receive(),
             DEFMT_CHANNEL.receive(),
@@ -398,7 +474,6 @@ async fn dispatch_request(
         }
 
         protocol::Request::GetConfig => {
-            use core::sync::atomic::Ordering::Relaxed;
             let scroll = crate::usb_hid::MULTIPLIER_SCROLL.load(Relaxed);
             let pan = crate::usb_hid::MULTIPLIER_PAN.load(Relaxed);
             let x = crate::usb_hid::MULTIPLIER_X.load(Relaxed);
@@ -421,7 +496,6 @@ async fn dispatch_request(
 
         protocol::Request::SetConfig { key, value } => {
             use crate::usb_hid::*;
-            use core::sync::atomic::Ordering::Relaxed;
             let valid = match *key {
                 CONFIG_KEY_SCROLL_MULT => {
                     MULTIPLIER_SCROLL.store(*value, Relaxed);
@@ -480,7 +554,6 @@ async fn dispatch_request(
         }
 
         protocol::Request::GetHidActivity => {
-            use core::sync::atomic::Ordering::Relaxed;
             let mut entries: [protocol::HidActivityEntry; protocol::HID_ACTIVITY_IFACE_COUNT] =
                 Default::default();
             for (i, entry) in entries.iter_mut().enumerate() {
@@ -490,7 +563,12 @@ async fn dispatch_request(
                 entry.last_report_id = crate::usb_hid::HID_ACTIVITY_LAST_REPORT_ID[i].load(Relaxed);
             }
             let now = embassy_time::Instant::now().as_ticks();
-            protocol::encode_response_hid_activity(cbor_buf, now, &entries).unwrap_or(0)
+            let rpc_counters = [
+                RPC_TX_TIMEOUTS.load(Relaxed),
+                RPC_CONTROL_QUEUE_FULL.load(Relaxed),
+            ];
+            protocol::encode_response_hid_activity(cbor_buf, now, &entries, rpc_counters)
+                .unwrap_or(0)
         }
 
         protocol::Request::SetActiveDevice { address, addr_kind } => {
@@ -527,6 +605,15 @@ async fn dispatch_request(
         protocol::Request::Restart => {
             let _ = BLE_CMD_CHANNEL.try_send(BleCommand::Restart);
             protocol::encode_response_ok(cbor_buf).unwrap_or(0)
+        }
+
+        protocol::Request::EnterBootloader => {
+            if BLE_CMD_CHANNEL.try_send(BleCommand::EnterBootloader).is_ok() {
+                protocol::encode_response_ok(cbor_buf).unwrap_or(0)
+            } else {
+                protocol::encode_response_error(cbor_buf, 2, "BOOTSEL request queue full")
+                    .unwrap_or(0)
+            }
         }
 
         protocol::Request::SetForcedOs { os } => {
